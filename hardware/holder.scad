@@ -8,17 +8,18 @@
 // Open this file in OpenSCAD, set `part`, press F6, then export as STL.
 // Or run hardware/build.sh to export everything.
 //
-// MEASURE YOUR ANTENNA BOARDS before printing and set the four ant_* values:
-// the defaults are estimates from a product photo.
+// ant_w_back and ant_t are as measured on the owner's antenna boards (50 mm,
+// 2 mm). ant_len and ant_w_front are estimates from a product photo; they only
+// change the pictures, not the printed parts.
 
 /* [What to make] */
 part = "assembly"; // [assembly, exploded, top, hub, clamp, cradle, latch, handle]
 
-/* [Antenna boards: measure yours] */
-ant_len     = 105;  // back edge (connector end) to front tip
-ant_w_back  = 60;   // width of the wide end, where the connector is
-ant_w_front = 36;   // width of the narrow end
-ant_t       = 1.6;  // board thickness
+/* [Antenna boards] */
+ant_len     = 105;  // back edge (connector end) to front tip (estimate, pictures only)
+ant_w_back  = 50;   // width of the wide end, where the connector is (measured)
+ant_w_front = 30;   // width of the narrow end (estimate, pictures only)
+ant_t       = 2;    // board thickness (measured; the clamp also holds boards down to about 1 mm thinner)
 sma_clear   = 9;    // keep-out radius around the connector, measured from the board's centre line
 n_ant       = 6;    // number of antennas
 
@@ -59,7 +60,8 @@ grip_in  = 24;    // clamp length behind the board's back edge
 grip_out = 18;    // fixed wall length alongside the board
 toe      = 16;    // clamp plate overlap on the board
 wall_t   = 5;
-plate_t  = 4.5;
+plate_t  = 4;
+rib_h    = 0.8;   // ridge on the clamp plate that presses on the board
 bolt_y   = [r_back - 8, r_back - 17];
 bolt_z   = deck_t + clamp_h * 0.55;
 
@@ -96,7 +98,7 @@ module clamp_wall() {
   difference() {
     union() {
       translate([xw - wall_t, r_back - grip_in, 0]) cube([wall_t, grip_in + grip_out, deck_t + clamp_h]);
-      translate([xw - eps, r_back - grip_in, 0]) cube([ant_t - 0.3, grip_in, deck_t + clamp_h]);
+      translate([xw - eps, r_back - grip_in, 0]) cube([ant_t - 0.2, grip_in, deck_t + clamp_h]);
       hull() {   // buttress
         translate([xw - wall_t - 12, r_back + 5, 0]) cube([12, grip_out - 5, deck_t]);
         translate([xw - wall_t - eps, r_back + 5, 0]) cube([eps, grip_out - 5, deck_t + clamp_h]);
@@ -109,10 +111,17 @@ module clamp_wall() {
   }
 }
 
-// Loose half of the clamp (print 6).
+// Loose half of the clamp (print 6). A ridge at its outer end presses the
+// board flat against the wall; the screws sit between that ridge and the ledge,
+// so the plate works as a lever and grips boards a little thinner or thicker
+// than ant_t just as well.
 module clamp_plate() {
+  x0 = ant_t / 2;
   difference() {
-    translate([ant_t / 2, r_back - grip_in, deck_t + 0.6]) cube([plate_t, grip_in + toe, clamp_h - 0.6]);
+    union() {
+      translate([x0 + rib_h, r_back - grip_in, deck_t + 0.6]) cube([plate_t, grip_in + toe, clamp_h - 0.6]);
+      translate([x0, r_back + toe - 3, deck_t + 0.6]) cube([rib_h + eps, 3, clamp_h - 0.6]);
+    }
     for (y = bolt_y) translate([0, y, bolt_z]) rotate([0, 90, 0]) cylinder(d = m3_clear, h = 40, center = true, $fn = 24);
   }
 }
@@ -344,7 +353,7 @@ if (part == "assembly") assembly();
 else if (part == "exploded") assembly(60);
 else if (part == "top") { assembly(); labels(); }
 else if (part == "hub") hub();
-else if (part == "clamp") translate([0, 0, ant_t / 2 + plate_t]) rotate([0, 90, 0]) translate([0, -r_back, 0]) clamp_plate();   // flat on its face
+else if (part == "clamp") translate([0, 0, ant_t / 2 + rib_h + plate_t]) rotate([0, 90, 0]) translate([0, -r_back, 0]) clamp_plate();   // outer face down, ridge up
 else if (part == "cradle") cradle();
 else if (part == "latch") latch();
 else if (part == "handle") translate([0, 0, 0]) rotate([180, 0, 0]) handle();   // flange on the bed

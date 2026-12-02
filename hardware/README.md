@@ -9,11 +9,11 @@ XIAOs, the Tab5 tilted towards you, a GPS antenna shelf and a pistol grip.
 | --- | --- |
 | ![Top view](../docs/holder_top.png) | ![Exploded view](../docs/holder_exploded.png) |
 
-> **Not test-printed, and the antenna board size is an estimate.** The model is
-> checked for valid, watertight solids and for collisions between parts, but
-> nobody has printed it yet. The antenna dimensions come from a product photo,
-> so **measure your boards and set the four `ant_*` values before printing the
-> hub.** The Tab5 size (128 x 80 x 12 mm) is from M5Stack's published figures.
+> **Not test-printed.** The model is checked for valid, watertight solids and
+> for collisions between parts, but nobody has printed it yet. The antenna
+> board's width (50 mm) and thickness (2 mm) are as measured on the real boards;
+> its length is an estimate from a product photo and only affects the pictures.
+> The Tab5 size (128 x 80 x 12 mm) is from M5Stack's published figures.
 
 ## Files
 
@@ -23,17 +23,17 @@ XIAOs, the Tab5 tilted towards you, a GPS antenna shelf and a pistol grip.
 | `stl/*.stl` | Ready-to-slice parts, exported with the default settings. |
 | `build.sh` | Re-exports the STL files and the pictures after you change a setting. |
 
-## Before you print: measure
+## Settings
 
-Open `holder.scad` in [OpenSCAD](https://openscad.org) and check these against
-your parts. The Customizer panel (Window > Customizer) shows them as fields.
+Open `holder.scad` in [OpenSCAD](https://openscad.org) to change any of these.
+The Customizer panel (Window > Customizer) shows them as fields.
 
-| Setting | Default | Measure |
+| Setting | Default | What it is |
 | --- | --- | --- |
-| `ant_len` | 105 | Antenna board, connector edge to tip |
-| `ant_w_back` | 60 | Board width at the connector end |
-| `ant_w_front` | 36 | Board width at the tip (only affects the pictures) |
-| `ant_t` | 1.6 | Board thickness |
+| `ant_w_back` | 50 | Antenna board width at the connector end (measured) |
+| `ant_t` | 2 | Board thickness (measured). The clamp also grips boards from about 1 mm up to 2.5 mm. |
+| `ant_len` | 105 | Board length, connector edge to tip (estimate; only affects the pictures) |
+| `ant_w_front` | 30 | Board width at the tip (estimate; only affects the pictures) |
 | `sma_clear` | 9 | Room needed around the connector and its plug, from the board's centre line |
 | `tab_lift` | 16 | Gap behind the tablet. 16 clears the Tab5's battery pack and jumper wires on the back header. |
 | `tab_tilt` | 20 | How far the screen leans back towards you, in degrees |
@@ -48,8 +48,8 @@ each part in the `part` setting, press F6, and export it.
 
 | Part | Qty | Size on the bed (mm) | Notes |
 | --- | --- | --- | --- |
-| `hub` | 1 | 160 x 160 x 92 | Floor down. Carries the antenna clamps, XIAO bays and the centre column. |
-| `clamp` | 6 | 20 x 40 x 4.5 | Flat. |
+| `hub` | 1 | 160 x 160 x 82 | Floor down. Carries the antenna clamps, XIAO bays and the centre column. |
+| `clamp` | 6 | 15 x 40 x 4.8 | Flat, with the small ridge on top. |
 | `cradle` | 1 | 200 x 99 x 33 | Flat. 141 x 99 with `gps_shelf = false`, for smaller printers. |
 | `latch` | 4 | 20 x 9 x 3 | Flat. |
 | `handle` | 1 | 72 x 72 x 112 | Flange down, grip pointing up. |
@@ -81,7 +81,8 @@ The latch screws cut their own thread in the plastic; do not overtighten them.
    into the hex pockets on the outside of the wall. Stand the board on edge with
    its bottom back corner on the hub floor, its back edge against the step in
    the wall, and the short stripes pointing outwards. Fit a clamp plate on the
-   other side and tighten the two screws until the board is firm.
+   other side, ridge towards the board, and tighten the two screws until the
+   board is firm. The plate ends up very slightly tilted; that is intended.
 4. **Pigtails.** Connect each XIAO to the antenna clockwise-before it, so the
    XIAO in the bay between antennas 0 and 1 serves antenna 0. Give that XIAO
    node id 0, and so on round.
@@ -107,7 +108,9 @@ slot and run Spin cal again.
   neighbouring boards about 6 cm apart where they are closest. The whole unit is
   about 334 mm across with the default antenna length.
 - The clamps grip only the bottom back corner of each board, below the
-  connector, so there is no plastic or metal near the active stripes.
+  connector, so there is no plastic or metal near the active stripes. Each
+  clamp plate is a lever: a ridge at its outer end presses the board against
+  the wall, so the exact board thickness does not matter.
 - The tablet sits above the antennas and behind all of them, and your hand is
   below them on the grip.
 - The model is drawn for six antennas. Other counts (`n_ant`) are not checked;
