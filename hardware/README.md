@@ -9,11 +9,11 @@ XIAOs, the Tab5 tilted towards you, a GPS antenna shelf and a pistol grip.
 | --- | --- |
 | ![Top view](../docs/holder_top.png) | ![Exploded view](../docs/holder_exploded.png) |
 
-> **Not test-printed.** The model is checked for valid, watertight solids and
-> for collisions between parts, but nobody has printed it yet. The antenna
-> board's width (50 mm) and thickness (2 mm) are as measured on the real boards;
-> its length is an estimate from a product photo and only affects the pictures.
-> The Tab5 size (128 x 80 x 12 mm) is from M5Stack's published figures.
+> **Printed and assembled once.** The owner printed the default files and fitted
+> the antennas, tablet, cradle and handle; everything fitted. The XIAO bays are
+> the one feature not yet tried with real boards. The antenna board's width
+> (50 mm) and thickness (2 mm) are as measured; its length in the model is an
+> estimate and only affects the pictures.
 
 ## Files
 
