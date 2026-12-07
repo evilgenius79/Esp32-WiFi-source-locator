@@ -9,19 +9,20 @@ XIAOs, the Tab5 tilted towards you, a GPS antenna shelf and a pistol grip.
 | --- | --- |
 | ![Top view](../docs/holder_top.png) | ![Exploded view](../docs/holder_exploded.png) |
 
-> **Printed and assembled once.** The owner printed the default files and fitted
-> the antennas, tablet, cradle and handle; everything fitted. The XIAO bays are
-> the one feature not yet tried with real boards. The antenna board's width
-> (50 mm) and thickness (2 mm) are as measured; its length in the model is an
-> estimate and only affects the pictures.
+> **Printed and assembled once** from the files here: the antennas, tablet,
+> cradle and handle all fitted. The XIAO bays are the one feature not yet tried
+> with real boards. The model is drawn for antenna boards 50 mm wide at the
+> connector end and 2 mm thick; if yours differ, change `ant_w_back` and `ant_t`
+> and re-export.
 
 ## Files
 
 | File | What |
 | --- | --- |
 | `holder.scad` | The model. Every dimension is a named setting at the top. |
-| `stl/*.stl` | Ready-to-slice parts, exported with the default settings. |
-| `build.sh` | Re-exports the STL files and the pictures after you change a setting. |
+| `stl/*.stl` | Ready-to-slice parts, exported with the default settings. Click one on GitHub to see it in 3D. |
+| `build.sh` | Re-exports the STL files, the pictures and the 3D viewer after you change a setting. |
+| `viewer/` | Source of the interactive 3D viewer and of the small model in the main README. |
 
 ## Settings
 
@@ -30,8 +31,8 @@ The Customizer panel (Window > Customizer) shows them as fields.
 
 | Setting | Default | What it is |
 | --- | --- | --- |
-| `ant_w_back` | 50 | Antenna board width at the connector end (measured) |
-| `ant_t` | 2 | Board thickness (measured). The clamp also grips boards from about 1 mm up to 2.5 mm. |
+| `ant_w_back` | 50 | Antenna board width at the connector end |
+| `ant_t` | 2 | Board thickness. The clamp also grips boards from about 1 mm up to 2.5 mm. |
 | `ant_len` | 105 | Board length, connector edge to tip (estimate; only affects the pictures) |
 | `ant_w_front` | 30 | Board width at the tip (estimate; only affects the pictures) |
 | `sma_clear` | 9 | Room needed around the connector and its plug, from the board's centre line |
@@ -48,11 +49,11 @@ each part in the `part` setting, press F6, and export it.
 
 | Part | Qty | Size on the bed (mm) | Notes |
 | --- | --- | --- | --- |
-| `hub` | 1 | 160 x 160 x 82 | Floor down. Carries the antenna clamps, XIAO bays and the centre column. |
-| `clamp` | 6 | 15 x 40 x 4.8 | Flat, with the small ridge on top. |
-| `cradle` | 1 | 200 x 99 x 33 | Flat. 141 x 99 with `gps_shelf = false`, for smaller printers. |
-| `latch` | 4 | 20 x 9 x 3 | Flat. |
-| `handle` | 1 | 72 x 72 x 112 | Flange down, grip pointing up. |
+| [`hub`](stl/hub.stl) | 1 | 160 x 160 x 82 | Floor down. Carries the antenna clamps, XIAO bays and the centre column. |
+| [`clamp`](stl/clamp.stl) | 6 | 15 x 40 x 4.8 | Flat, with the small ridge on top. |
+| [`cradle`](stl/cradle.stl) | 1 | 200 x 99 x 33 | Flat. 141 x 99 with `gps_shelf = false`, for smaller printers. |
+| [`latch`](stl/latch.stl) | 4 | 20 x 9 x 3 | Flat. |
+| [`handle`](stl/handle.stl) | 1 | 72 x 72 x 112 | Flange down, grip pointing up. |
 
 All parts are drawn to print **without supports**. PETG or PLA, 0.2 mm layers,
 3 walls, 20 to 30 % infill. Do not use carbon-fibre or metal-filled filament:

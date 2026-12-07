@@ -1,7 +1,8 @@
 #!/bin/sh
-# Exports the printable STL files and the preview pictures from holder.scad.
-# Needs OpenSCAD; the pictures also need xvfb-run and Python with Pillow.
-#   hardware/build.sh          STL files + pictures
+# Exports the printable STL files, the preview pictures and the 3D viewer from
+# holder.scad. Needs OpenSCAD; the pictures also need xvfb-run and Python 3
+# with Pillow.
+#   hardware/build.sh          STL files + pictures + 3D viewer
 #   hardware/build.sh stl      STL files only
 set -e
 cd "$(dirname "$0")"
@@ -24,3 +25,6 @@ im.save('../docs/$1.png', optimize=True)"
 shot holder          assembly "0,0,30,58,0,25,840"
 shot holder_top      top      "0,-4,0,0,0,0,1080"
 shot holder_exploded exploded "0,0,40,62,0,25,1250"
+
+# the interactive 3D viewer (docs/viewer) and the small model inside the main README
+python3 viewer/build.py

@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WiFi Locator Holder</title>
+<meta name="description" content="Turn, zoom and pull apart the 3D-printable holder for the ESP32 WiFi source locator.">
+<meta property="og:title" content="WiFi Locator Holder">
+<meta property="og:description" content="Turn, zoom and pull apart the 3D-printable holder for the ESP32 WiFi source locator.">
+<meta property="og:image" content="poster.jpg">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+  /* Layout: one screen. The model takes the stage; a parts panel sits beside it, or below it on a phone. */
+  :root {
+    --bg: #ECEFF3;
+    --stage-a: #FBFCFD;
+    --stage-b: #DFE5EC;
+    --panel: #FFFFFF;
+    --line: #D3DAE3;
+    --ink: #17202B;
+    --muted: #586474;
+    --accent: #C9611C;       /* the orange filament the holder is drawn in */
+    --accent-soft: #FBE9DB;
+    --accent-ink: #FFFFFF;
+    --font-display: "Space Grotesk", "Inter", system-ui, sans-serif;
+    --font-body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #10141A; --stage-a: #222B36; --stage-b: #12171E; --panel: #171D26; --line: #2B3542;
+      --ink: #E7ECF2; --muted: #96A2B2; --accent: #F08A3C; --accent-soft: #3A2616; --accent-ink: #1B1105;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #10141A; --stage-a: #222B36; --stage-b: #12171E; --panel: #171D26; --line: #2B3542;
+    --ink: #E7ECF2; --muted: #96A2B2; --accent: #F08A3C; --accent-soft: #3A2616; --accent-ink: #1B1105;
+    color-scheme: dark;
+  }
+
+  html { box-sizing: border-box; height: 100%; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  body { margin: 0; }
+  img { max-width: 100%; }
+  [hidden] { display: none !important; }
+  *, *::before, *::after { box-sizing: inherit; }
+  body { height: 100%; background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 14px; line-height: 1.45; }
+
+  .app {
+    height: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 12px 16px;
+    padding-block: 12px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; min-width: 0; }
+  h1 { margin: 0; font-family: var(--font-display); font-weight: 600; font-size: 1.35rem; letter-spacing: -0.01em; text-wrap: balance; }
+  header p { margin: 0; color: var(--muted); min-width: 0; }
+
+  .stage {
+    position: relative; min-width: 0; min-height: 0; overflow: hidden;
+    border: 1px solid var(--line); border-radius: 14px;
+    background: radial-gradient(120% 90% at 50% 35%, var(--stage-a), var(--stage-b));
+  }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; outline: none; }
+  .stage canvas:active { cursor: grabbing; }
+  .stage canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+  #poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; mix-blend-mode: multiply; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) #poster { mix-blend-mode: normal; opacity: 0.9; } }
+  :root[data-theme="dark"] #poster { mix-blend-mode: normal; opacity: 0.9; }
+  .note {
+    position: absolute; left: 12px; top: 12px; max-width: calc(100% - 24px);
+    padding: 6px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line);
+    color: var(--muted); font-size: 0.86rem; transition: opacity 0.4s;
+  }
+  .note.gone { opacity: 0; pointer-events: none; }
+
+  .panel { min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 2px; }
+  .panel > * { flex-shrink: 0; }   /* scroll the panel rather than squash its contents */
+  .block { display: flex; flex-direction: column; gap: 8px; }
+  .label { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  button { font: inherit; color: inherit; }
+  .pill {
+    padding: 7px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); cursor: pointer;
+  }
+  .pill:hover { border-color: var(--muted); }
+  .pill[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .slider { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+  .slider input { width: 100%; accent-color: var(--accent); }
+  .slider span { color: var(--muted); font-size: 0.86rem; }
+  .check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .check input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+  .card { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 12px 14px; min-height: 5.6em; }
+  .card h2 { margin: 0 0 2px; font-family: var(--font-display); font-weight: 600; font-size: 1.05rem; }
+  .card .meta { font-family: var(--font-mono); font-size: 0.8rem; color: var(--accent); font-variant-numeric: tabular-nums; }
+  .card p { margin: 6px 0 0; color: var(--muted); }
+  .card.empty p { margin: 0; }
+
+  .parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+  .part {
+    width: 100%; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 10px;
+    padding: 7px 10px; border: 1px solid transparent; border-radius: 9px; background: none; text-align: left; cursor: pointer;
+  }
+  .part:hover { background: var(--panel); border-color: var(--line); }
+  .part[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+  .sw { width: 16px; height: 16px; border-radius: 4px; border: 1px solid var(--line); }
+  .part .qty { font-family: var(--font-mono); font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .foot { color: var(--muted); font-size: 0.86rem; margin: 0; padding-bottom: 4px; }
+
+  @media (max-width: 820px) {
+    .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(230px, 48%) minmax(0, 1fr); }
+    h1 { font-size: 1.15rem; }
+  }
+  @media (prefers-reduced-motion: reduce) { .note { transition: none; } }
+  header a { color: var(--accent); margin-left: auto; white-space: nowrap; }
+</style>
+</head>
+<body>
+
+<div class="app">
+  <header>
+    <h1>WiFi Locator Holder</h1>
+    <p>About __SPAN__ mm across. __N_WORD__ antennas, __STEP__° apart, numbered clockwise from the front.</p>
+    <a href="__REPO__">Project on GitHub</a>
+  </header>
+
+  <div class="stage" id="stage">
+    <img id="poster" src="poster.jpg" alt="The assembled holder: an orange printed hub with six green antenna boards as spokes, a tablet on top and a grip underneath.">
+    <canvas id="view" tabindex="0" aria-label="3D model of the holder. Drag to turn it, pinch or scroll to zoom."></canvas>
+    <div class="note" id="note" role="status">Loading the 3D model…</div>
+  </div>
+
+  <div class="panel">
+    <div class="block">
+      <span class="label" id="lbl-views">Look from</span>
+      <div class="row" role="group" aria-labelledby="lbl-views">
+        <button class="pill" id="v-you" data-view="you" aria-pressed="true">Where you stand</button>
+        <button class="pill" id="v-front" data-view="front" aria-pressed="false">Front</button>
+        <button class="pill" id="v-top" data-view="top" aria-pressed="false">Above</button>
+        <button class="pill" id="v-side" data-view="side" aria-pressed="false">Side</button>
+        <button class="pill" id="v-below" data-view="below" aria-pressed="false">Below</button>
+      </div>
+    </div>
+
+    <div class="block">
+      <label class="label" for="explode">Pull apart</label>
+      <div class="slider">
+        <span>Together</span>
+        <input type="range" id="explode" min="0" max="100" value="0" step="1">
+        <span>Apart</span>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="only-printed"> Printed parts only</label>
+        <label class="check"><input type="checkbox" id="spin"> Turn slowly</label>
+      </div>
+    </div>
+
+    <div class="card empty" id="card" aria-live="polite">
+      <p>Tap any part, on the model or in the lists below, to see what it is.</p>
+    </div>
+
+    <div class="block">
+      <span class="label">You print</span>
+      <ul class="parts" id="list-print"></ul>
+    </div>
+    <div class="block">
+      <span class="label">You supply</span>
+      <ul class="parts" id="list-supply"></ul>
+    </div>
+    <p class="foot">The antennas, tablet and GPS antenna are stand-ins. The antenna width (__ANT_W__ mm) and thickness (__ANT_T__ mm) are as measured; its length is an estimate.</p>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+(function () {
+  'use strict';
+  var SCREEN = 'data:image/png;base64,__SCREEN_B64__';
+
+  // Filled in by hardware/viewer/build.py from holder.scad and the exported print files.
+  var DIM = __DIMS__;
+  var SIZE = __SIZES__;
+
+  // What each part is.
+  var PARTS = {
+    hub:     { name: 'Hub', group: 'print', qty: 1, size: SIZE.hub, swatch: '#E8833A',
+               note: 'Six antenna clamps, six XIAO bays, and the centre column the wires run up.' },
+    clamp:   { name: 'Clamp plate', group: 'print', qty: DIM.n_ant, size: SIZE.clamp, swatch: '#F2B26B',
+               note: 'The loose half of each antenna clamp. Two M3 screws make its ridge press the bottom back corner of the board against the hub.' },
+    cradle:  { name: 'Tablet cradle', group: 'print', qty: 1, size: SIZE.cradle, swatch: '#E8833A',
+               note: 'Leans the screen ' + DIM.tab_tilt + '° towards you. The GPS antenna shelf is on its left.' },
+    latch:   { name: 'Latch', group: 'print', qty: 4, size: SIZE.latch, swatch: '#F2B26B',
+               note: 'Swings over a corner of the tablet to hold it in.' },
+    handle:  { name: 'Handle', group: 'print', qty: 1, size: SIZE.handle, swatch: '#3B4048',
+               note: 'Bolts under the hub, so your hand stays below the antennas.' },
+    antenna: { name: 'Yagi antenna', group: 'supply', qty: DIM.n_ant, size: DIM.ant_w_back + ' mm wide, ' + DIM.ant_t + ' mm thick', swatch: '#1E7D45',
+               note: 'Stands on edge with the short stripes pointing out. Width and thickness are as measured; the length shown is an estimate.' },
+    xiao:    { name: 'XIAO board', group: 'supply', qty: DIM.n_ant, size: '21 × 17.8 mm', swatch: '#20242A',
+               note: 'One per antenna, USB socket facing outwards, held down with a cable tie.' },
+    lead:    { name: 'Antenna lead', group: 'supply', qty: DIM.n_ant, size: '10 to 15 cm', swatch: '#15171A',
+               note: 'U.FL to SMA pigtail from each XIAO to its antenna.' },
+    tab5:    { name: 'M5Stack Tab5', group: 'supply', qty: 1, size: DIM.tab_w + ' × ' + DIM.tab_d + ' × ' + DIM.tab_t + ' mm', swatch: '#2A2D33',
+               note: 'Sits ' + DIM.tab_lift + ' mm above the cradle, so a battery pack and header wires fit underneath.' },
+    gps:     { name: 'GPS antenna', group: 'supply', qty: 1, size: 'your own', swatch: '#F4F4F2',
+               note: 'Tie or tape it to the shelf. Shown as a plain disc.' }
+  };
+  // mesh id -> [part, colour, roughness, metalness, draw edges]
+  var MESHES = {
+    hub: ['hub', '#E8833A', 0.7, 0, true], clamp: ['clamp', '#F2B26B', 0.7, 0, true], cradle: ['cradle', '#E8833A', 0.7, 0, true],
+    latches: ['latch', '#F2B26B', 0.7, 0, true], handle: ['handle', '#3B4048', 0.8, 0, true],
+    pcb: ['antenna', '#1E7D45', 0.55, 0, true], copper: ['antenna', '#D8DCE0', 0.4, 0.25, false], sma: ['antenna', '#D4A537', 0.35, 0.3, false],
+    plug: ['lead', '#B9BDC2', 0.4, 0.25, false], cable: ['lead', '#15171A', 0.6, 0, false],
+    xiaopcb: ['xiao', '#20242A', 0.6, 0, false], metal: ['xiao', '#C9CDD2', 0.35, 0.3, false],
+    tabbody: ['tab5', '#2A2D33', 0.5, 0, true], gpstop: ['gps', '#F4F4F2', 0.6, 0, false], gpsbase: ['gps', '#2A2D33', 0.6, 0, false]
+  };
+  // Dimensions of the model, in millimetres.
+  var N = DIM.n_ant, R_BACK = DIM.r_back, ANT_LEN = DIM.ant_len, Z_AXIS = DIM.z_axis, Z_PIVOT = DIM.z_pivot,
+      TILT = DIM.tab_tilt, SCREEN_Z = DIM.screen_z;
+
+  var note = document.getElementById('note');
+  var card = document.getElementById('card');
+  var canvas = document.getElementById('view');
+  var stage = document.getElementById('stage');
+  var poster = document.getElementById('poster');
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var selected = null, pick = function () {};
+
+  // ---- parts lists (work even if the 3D view cannot start)
+  Object.keys(PARTS).forEach(function (id) {
+    var p = PARTS[id];
+    var li = document.createElement('li');
+    var b = document.createElement('button');
+    b.className = 'part'; b.id = 'part-' + id; b.setAttribute('aria-pressed', 'false');
+    var sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = p.swatch;
+    var nm = document.createElement('span'); nm.textContent = p.name;
+    var q = document.createElement('span'); q.className = 'qty'; q.textContent = '×' + p.qty;
+    b.appendChild(sw); b.appendChild(nm); b.appendChild(q);
+    b.addEventListener('click', function () { select(selected === id ? null : id); });
+    li.appendChild(b);
+    document.getElementById(p.group === 'print' ? 'list-print' : 'list-supply').appendChild(li);
+  });
+
+  function select(id) {
+    selected = id;
+    Object.keys(PARTS).forEach(function (k) {
+      document.getElementById('part-' + k).setAttribute('aria-pressed', k === id ? 'true' : 'false');
+    });
+    card.textContent = '';
+    if (!id) {
+      card.className = 'card empty';
+      var hint = document.createElement('p');
+      hint.textContent = 'Tap any part, on the model or in the lists below, to see what it is.';
+      card.appendChild(hint);
+    } else {
+      var p = PARTS[id];
+      card.className = 'card';
+      var h = document.createElement('h2'); h.textContent = p.name;
+      var m = document.createElement('div'); m.className = 'meta';
+      m.textContent = (p.group === 'print' ? 'Print ' : 'You supply ') + p.qty + '  ·  ' + p.size;
+      var t = document.createElement('p'); t.textContent = p.note;
+      card.appendChild(h); card.appendChild(m); card.appendChild(t);
+    }
+    pick(id);
+  }
+
+  function fail(msg) { note.textContent = msg; note.classList.remove('gone'); }
+
+  if (!window.THREE || !THREE.OrbitControls) { fail('The 3D view could not load here, so this is a still picture.'); return; }
+
+  // ---- load the geometry, showing how much has arrived
+  function loadModel() {
+    return fetch('model.json').then(function (res) {
+      if (!res.ok) throw new Error('model.json ' + res.status);
+      if (!res.body || !res.body.getReader) return res.json();
+      var reader = res.body.getReader(), chunks = [], got = 0;
+      function step() {
+        return reader.read().then(function (r) {
+          if (r.done) return;
+          chunks.push(r.value); got += r.value.length;
+          note.textContent = 'Loading the 3D model… ' + Math.round(got / 1024) + ' KB';
+          return step();
+        });
+      }
+      return step().then(function () {
+        var all = new Uint8Array(got), o = 0;
+        chunks.forEach(function (c) { all.set(c, o); o += c.length; });
+        return JSON.parse(new TextDecoder().decode(all));
+      });
+    });
+  }
+
+  function decode(rec) {   // base64 of little-endian int16, 0.02 mm per step
+    var bin = atob(rec.q), n = bin.length / 2, out = new Float32Array(n);
+    for (var i = 0; i < n; i++) {
+      var v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+      out[i] = (v >= 32768 ? v - 65536 : v) / 50;
+    }
+    var g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(out, 3));
+    return g;
+  }
+
+  loadModel().then(start).catch(function () { fail('The 3D model could not load, so this is a still picture.'); });
+
+  function start(records) {
+    var renderer;
+    try { renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: true }); }
+    catch (e) { fail('This device could not start the 3D view, so this is a still picture.'); return; }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.outputEncoding = THREE.sRGBEncoding;
+
+    THREE.Object3D.DefaultUp.set(0, 0, 1);   // the model is drawn with Z up
+    var scene = new THREE.Scene();
+    var camera = new THREE.PerspectiveCamera(32, 1, 10, 6000);
+    camera.up.set(0, 0, 1);
+    var target = new THREE.Vector3(0, 0, 12);
+
+    var hemi = new THREE.HemisphereLight(0xffffff, 0x8a94a3, 0.8); hemi.position.set(0, 0, 1); scene.add(hemi);
+    var key = new THREE.DirectionalLight(0xffffff, 0.85); key.position.set(260, -420, 620); scene.add(key);
+    var fill = new THREE.DirectionalLight(0xffffff, 0.3); fill.position.set(-380, 300, 160); scene.add(fill);
+
+    function srgb(hex) { return new THREE.Color(hex).convertSRGBToLinear(); }
+    var geo = {}, mats = {}, edgeMats = {}, edgeGeo = {};
+    records.forEach(function (r) { geo[r.id] = decode(r); });
+    Object.keys(MESHES).forEach(function (id) {
+      var m = MESHES[id];
+      mats[id] = new THREE.MeshStandardMaterial({ color: srgb(m[1]), roughness: m[2], metalness: m[3], flatShading: true });
+      if (m[4]) {
+        edgeGeo[id] = new THREE.EdgesGeometry(geo[id], 30);
+        edgeMats[id] = new THREE.LineBasicMaterial({ color: 0x0d1117, transparent: true, opacity: 0.3 });
+      }
+    });
+
+    var movers = [];      // { obj, base, dir } : obj.position = base + dir * explode
+    var partObjs = {};    // part id -> objects, for hiding the bought parts
+    var pickable = [];
+    function mesh(id) {
+      var g = new THREE.Group();
+      var m = new THREE.Mesh(geo[id], mats[id]);
+      m.userData.part = MESHES[id][0];
+      g.add(m); pickable.push(m);
+      if (edgeGeo[id]) g.add(new THREE.LineSegments(edgeGeo[id], edgeMats[id]));
+      (partObjs[MESHES[id][0]] = partObjs[MESHES[id][0]] || []).push(g);
+      return g;
+    }
+    function mover(obj, x, y, z) { movers.push({ obj: obj, base: obj.position.clone(), dir: new THREE.Vector3(x, y, z) }); return obj; }
+
+    // Text that always faces the viewer (antenna numbers, front and back markers).
+    var labels = [];
+    function label(text, w) {
+      var c = document.createElement('canvas'); c.width = 256; c.height = 128;
+      var tex = new THREE.CanvasTexture(c); tex.encoding = THREE.sRGBEncoding;
+      var s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
+      s.scale.set(w, w / 2, 1);
+      labels.push({ c: c, tex: tex, text: text });
+      return s;
+    }
+    function paintLabels() {
+      var ink = getComputedStyle(document.documentElement).getPropertyValue('--ink').trim() || '#17202B';
+      labels.forEach(function (l) {
+        var x = l.c.getContext('2d');
+        x.clearRect(0, 0, 256, 128);
+        x.fillStyle = ink; x.textAlign = 'center'; x.textBaseline = 'middle';
+        x.font = '600 ' + (l.text.length > 1 ? 54 : 84) + 'px "Space Grotesk", system-ui, sans-serif';
+        x.fillText(l.text, 128, 68);
+        l.tex.needsUpdate = true;
+      });
+      dirty = true;
+    }
+
+    scene.add(mesh('hub'));
+    scene.add(mover(mesh('handle'), 0, 0, -48));
+    var cables = [];
+    for (var i = 0; i < N; i++) {
+      var spoke = new THREE.Group(); spoke.rotation.z = -i * 2 * Math.PI / N; scene.add(spoke);   // +Y = out along antenna i
+      spoke.add(mover(mesh('clamp'), 30, 0, 0));
+      var ant = mover(new THREE.Group(), 0, 72, 0); spoke.add(ant);
+      ['pcb', 'copper', 'sma', 'plug'].forEach(function (id) { ant.add(mesh(id)); });
+      var num = label(String(i), 44); num.position.set(0, R_BACK + ANT_LEN + 16, Z_AXIS); ant.add(num);
+      if (i === 0) { var f = label('FRONT', 78); f.position.set(0, R_BACK + ANT_LEN + 54, Z_AXIS); ant.add(f); }
+      if (i === Math.floor(N / 2)) { var u = label('YOU', 66); u.position.set(0, R_BACK + ANT_LEN + 52, Z_AXIS); ant.add(u); }
+      var cab = mesh('cable'); spoke.add(cab); cables.push(cab);
+      var bay = new THREE.Group(); bay.rotation.z = -(i + 0.5) * 2 * Math.PI / N; scene.add(bay);   // XIAO sits between two antennas
+      var xi = mover(new THREE.Group(), 0, 0, 30); bay.add(xi);
+      xi.add(mesh('xiaopcb')); xi.add(mesh('metal'));
+    }
+    var top = mover(new THREE.Group(), 0, 0, 54);   // the cradle and everything on it, tilted towards you
+    top.position.set(0, 0, Z_PIVOT); movers[movers.length - 1].base.copy(top.position);
+    top.rotation.x = TILT * Math.PI / 180;
+    scene.add(top);
+    top.add(mesh('cradle'));
+    top.add(mover(mesh('latches'), 0, 0, 72));
+    var tab = mover(new THREE.Group(), 0, 0, 48); top.add(tab);
+    tab.add(mesh('tabbody')); tab.add(mesh('gpstop')); tab.add(mesh('gpsbase'));
+    var shot = new THREE.TextureLoader().load(SCREEN, function () { dirty = true; });
+    shot.encoding = THREE.sRGBEncoding; shot.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    var screen = new THREE.Mesh(new THREE.PlaneGeometry(110.6, 62.2), new THREE.MeshBasicMaterial({ map: shot }));
+    screen.position.set(0, 0, SCREEN_Z + 0.15); screen.userData.part = 'tab5';
+    tab.add(screen); pickable.push(screen);
+    (partObjs.tab5 = partObjs.tab5 || []).push(screen);
+
+    // soft shadow on the ground under the grip
+    var sc = document.createElement('canvas'); sc.width = sc.height = 128;
+    var sx = sc.getContext('2d'), grad = sx.createRadialGradient(64, 64, 0, 64, 64, 64);
+    grad.addColorStop(0, 'rgba(0,0,0,0.32)'); grad.addColorStop(1, 'rgba(0,0,0,0)');
+    sx.fillStyle = grad; sx.fillRect(0, 0, 128, 128);
+    var shadow = new THREE.Mesh(new THREE.PlaneGeometry(520, 520),
+      new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false }));
+    shadow.position.z = -DIM.handle_len - 2; scene.add(shadow);
+
+    // ---- camera
+    var controls = new THREE.OrbitControls(camera, canvas);
+    controls.target.copy(target);
+    controls.enableDamping = true; controls.dampingFactor = 0.09;
+    controls.minDistance = 160; controls.maxDistance = 3200;
+    controls.autoRotateSpeed = 0.9;
+    var VIEWS = { you: [0.34, -1, 0.72], front: [-0.42, 1, 0.5], top: [0, -0.02, 1], side: [1, -0.08, 0.3], below: [0.5, -0.85, -0.62] };
+    var explode = 0, dirty = true, fly = null;
+    function fitDistance() {
+      var v = camera.fov * Math.PI / 360, h = Math.atan(Math.tan(v) * camera.aspect);
+      return (205 + 92 * explode) / Math.sin(Math.min(v, h));
+    }
+    function goTo(name, instant) {
+      var d = VIEWS[name], to = new THREE.Vector3(d[0], d[1], d[2]).normalize().multiplyScalar(fitDistance()).add(target);
+      Array.prototype.forEach.call(document.querySelectorAll('[data-view]'), function (b) {
+        b.setAttribute('aria-pressed', b.getAttribute('data-view') === name ? 'true' : 'false');
+      });
+      if (instant || reduceMotion) { camera.position.copy(to); controls.target.copy(target); fly = null; }
+      else fly = { from: camera.position.clone(), to: to, tFrom: controls.target.clone(), t0: performance.now() };
+      dirty = true;
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('[data-view]'), function (b) {
+      b.addEventListener('click', function () { stopSpin(); goTo(b.getAttribute('data-view')); });
+    });
+
+    function applyExplode() {
+      movers.forEach(function (m) { m.obj.position.copy(m.base).addScaledVector(m.dir, explode); });
+      cables.forEach(function (c) { c.visible = explode < 0.03 && !onlyPrinted.checked; });
+      dirty = true;
+    }
+    var slider = document.getElementById('explode');
+    slider.addEventListener('input', function () {
+      var before = fitDistance();
+      explode = slider.value / 100;
+      var dist = camera.position.distanceTo(controls.target) * fitDistance() / before;   // keep everything in view
+      camera.position.sub(controls.target).setLength(dist).add(controls.target);
+      applyExplode();
+    });
+
+    var onlyPrinted = document.getElementById('only-printed');
+    onlyPrinted.addEventListener('change', function () {
+      Object.keys(PARTS).forEach(function (id) {
+        if (PARTS[id].group === 'supply') (partObjs[id] || []).forEach(function (o) { o.visible = !onlyPrinted.checked; });
+      });
+      applyExplode();
+    });
+
+    var spin = document.getElementById('spin');
+    function stopSpin() { spin.checked = false; controls.autoRotate = false; }
+    spin.addEventListener('change', function () { controls.autoRotate = spin.checked; dirty = true; });
+    spin.checked = !reduceMotion; controls.autoRotate = spin.checked;
+
+    // ---- picking a part on the model
+    pick = function (id) {
+      Object.keys(MESHES).forEach(function (mid) {
+        var on = !id || MESHES[mid][0] === id, m = mats[mid];
+        m.transparent = !on; m.opacity = on ? 1 : 0.13; m.depthWrite = on; m.needsUpdate = true;
+        if (edgeMats[mid]) edgeMats[mid].opacity = on ? 0.3 : 0.05;
+      });
+      screen.material.transparent = !!id && id !== 'tab5'; screen.material.opacity = (!id || id === 'tab5') ? 1 : 0.13;
+      screen.material.needsUpdate = true;
+      dirty = true;
+    };
+    var ray = new THREE.Raycaster(), down = null;
+    canvas.addEventListener('pointerdown', function (e) {
+      down = { x: e.clientX, y: e.clientY };
+      stopSpin(); note.classList.add('gone');
+    });
+    canvas.addEventListener('pointerup', function (e) {
+      if (!down || Math.abs(e.clientX - down.x) + Math.abs(e.clientY - down.y) > 8) { down = null; return; }
+      down = null;
+      var r = canvas.getBoundingClientRect();
+      ray.setFromCamera({ x: (e.clientX - r.left) / r.width * 2 - 1, y: -(e.clientY - r.top) / r.height * 2 + 1 }, camera);
+      var hits = ray.intersectObjects(pickable, false).filter(function (h) {
+        var o = h.object; while (o) { if (!o.visible) return false; o = o.parent; } return true;
+      });
+      var id = hits.length ? hits[0].object.userData.part : null;
+      select(id === selected ? null : id);
+    });
+    canvas.addEventListener('wheel', function () { stopSpin(); note.classList.add('gone'); }, { passive: true });
+    controls.addEventListener('change', function () { dirty = true; });
+
+    // ---- size, theme, drawing
+    function resize() {
+      var w = stage.clientWidth, h = stage.clientHeight;
+      if (!w || !h) return;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h; camera.updateProjectionMatrix();
+      dirty = true;
+    }
+    if (window.ResizeObserver) new ResizeObserver(resize).observe(stage); else window.addEventListener('resize', resize);
+    resize();
+    paintLabels();
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(paintLabels);
+    if (window.matchMedia) {
+      var mq = window.matchMedia('(prefers-color-scheme: dark)');
+      if (mq.addEventListener) mq.addEventListener('change', paintLabels);
+    }
+    if (window.MutationObserver) new MutationObserver(paintLabels).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+    goTo('you', true);
+    applyExplode();
+    var first = true;
+    function frame(now) {
+      requestAnimationFrame(frame);
+      if (fly) {
+        var k = Math.min(1, (now - fly.t0) / 600), e = k * k * (3 - 2 * k);
+        camera.position.lerpVectors(fly.from, fly.to, e);
+        controls.target.lerpVectors(fly.tFrom, target, e);
+        if (k >= 1) fly = null;
+        dirty = true;
+      }
+      if (controls.update()) dirty = true;
+      if (!dirty) return;
+      dirty = false;
+      renderer.render(scene, camera);
+      if (first) {
+        first = false; poster.hidden = true;
+        note.textContent = 'Drag to turn. Pinch or scroll to zoom. Tap a part to name it.';
+      }
+    }
+    requestAnimationFrame(frame);
+    window.__holderReady = true;
+  }
+})();
+</script>
+</body>
+</html>

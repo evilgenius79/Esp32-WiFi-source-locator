@@ -258,26 +258,31 @@ module handle() {
 
 // ---------------------------------------------------------------- stand-ins for the bought parts (pictures only)
 
+// Each coloured piece has a name, so the 3D viewer (hardware/viewer) can export
+// them one at a time by setting $show. Normally everything is shown.
+$show = "all";
+module tint(name, c) { if ($show == "all" || $show == name) color(c) children(); }
+
 module ant_board() {   // standing on edge, back edge at y = 0, centre line at z = 0
-  color("#1E7D45") rotate([90, 0, 90]) linear_extrude(ant_t, center = true)
+  tint("pcb", "#1E7D45") rotate([90, 0, 90]) linear_extrude(ant_t, center = true)
     polygon([[0, -ant_w_back / 2], [0, ant_w_back / 2], [ant_len, ant_w_front / 2], [ant_len, -ant_w_front / 2]]);
   for (e = [[6, 0.86, 6], [19, 0.74, 4], [0.36 * ant_len, 0.62, 6], [0.52 * ant_len, 0.56, 6], [0.68 * ant_len, 0.50, 6], [0.84 * ant_len, 0.44, 6]])
-    color("#D8DCE0") translate([0, e[0], 0]) cube([ant_t + 0.3, e[2], e[1] * ant_w_back], center = true);
-  color("#D4A537") translate([0, -5, 0]) rotate([90, 0, 0]) cylinder(d = 6.2, h = 10, center = true, $fn = 24);
-  color("#D4A537") translate([0, 1.5, 0]) cube([4.5, 5, 6.4], center = true);
-  color("#B9BDC2") translate([0, -16, 0]) rotate([90, 0, 0]) cylinder(d = 8, h = 12, center = true, $fn = 6);   // pigtail plug
+    tint("copper", "#D8DCE0") translate([0, e[0], 0]) cube([ant_t + 0.3, e[2], e[1] * ant_w_back], center = true);
+  tint("sma", "#D4A537") translate([0, -5, 0]) rotate([90, 0, 0]) cylinder(d = 6.2, h = 10, center = true, $fn = 24);
+  tint("sma", "#D4A537") translate([0, 1.5, 0]) cube([4.5, 5, 6.4], center = true);
+  tint("plug", "#B9BDC2") translate([0, -16, 0]) rotate([90, 0, 0]) cylinder(d = 8, h = 12, center = true, $fn = 6);   // pigtail plug
 }
 
 module xiao_mock() {   // sitting in a bay
   translate([0, xiao_r, deck_t + 1.2]) {
-    color("#20242A") translate([-xiao_w / 2, -xiao_l / 2, 0]) cube([xiao_w, xiao_l, 1.2]);
-    color("#C9CDD2") translate([-5.5, -xiao_l / 2 + 1.5, 1.2]) cube([11, 10.5, 2]);
-    color("#C9CDD2") translate([-4.5, xiao_l / 2 - 6, 1.2]) cube([9, 7.4, 3.2]);
+    tint("xiaopcb", "#20242A") translate([-xiao_w / 2, -xiao_l / 2, 0]) cube([xiao_w, xiao_l, 1.2]);
+    tint("metal", "#C9CDD2") translate([-5.5, -xiao_l / 2 + 1.5, 1.2]) cube([11, 10.5, 2]);
+    tint("metal", "#C9CDD2") translate([-4.5, xiao_l / 2 - 6, 1.2]) cube([9, 7.4, 3.2]);
   }
 }
 
 module cable(pts, d = 1.6) {
-  color("#15171A") for (i = [0 : len(pts) - 2]) hull() {
+  tint("cable", "#15171A") for (i = [0 : len(pts) - 2]) hull() {
     translate(pts[i]) sphere(d = d, $fn = 10);
     translate(pts[i + 1]) sphere(d = d, $fn = 10);
   }
@@ -285,31 +290,44 @@ module cable(pts, d = 1.6) {
 
 module tab5_mock() {
   translate([0, 0, cr_t + tab_lift]) {
-    color("#2A2D33") hull() for (sx = [-1, 1], sy = [-1, 1]) translate([sx * (tab_w / 2 - 6), sy * (tab_d / 2 - 6), 0]) cylinder(r = 6, h = tab_t);
+    tint("tabbody", "#2A2D33") hull() for (sx = [-1, 1], sy = [-1, 1]) translate([sx * (tab_w / 2 - 6), sy * (tab_d / 2 - 6), 0]) cylinder(r = 6, h = tab_t);
     translate([0, 0, tab_t]) {
-      color("#0E1116") translate([-55.3, -31.1, 0]) cube([110.6, 62.2, 0.3]);
+      tint("screen", "#0E1116") translate([-55.3, -31.1, 0]) cube([110.6, 62.2, 0.3]);
       // a hint of the Hunt screen
-      color("#1A202A") translate([-27, 0, 0.3]) cylinder(r = 26, h = 0.2);
-      color("#35C2FF") translate([-27, 0, 0.5]) rotate([0, 0, -35]) hull() { translate([0, 20, 0]) cylinder(r = 0.6, h = 0.2); translate([-7, 6, 0]) cylinder(r = 0.6, h = 0.2); translate([7, 6, 0]) cylinder(r = 0.6, h = 0.2); }
-      color("#35C2FF") translate([-27, 0, 0.5]) rotate([0, 0, -35]) translate([-2, -8, 0]) cube([4, 16, 0.2]);
-      color("#FFD23C") translate([8, 14, 0.3]) cube([20, 9, 0.2]);
-      color("#232B38") translate([8, 6, 0.3]) cube([44, 4, 0.2]);
-      color("#FFD23C") translate([8, 6, 0.4]) cube([29, 4, 0.2]);
-      color("#1A202A") translate([8, -12, 0.3]) cube([44, 14, 0.2]);
-      for (k = [0 : 2]) color("#232B38") translate([8 + k * 15, -27, 0.3]) cube([13.5, 8, 0.2]);
-      color("#35C2FF") translate([-52, 25, 0.3]) cube([16, 5, 0.2]);
+      tint("screen", "#1A202A") translate([-27, 0, 0.3]) cylinder(r = 26, h = 0.2);
+      tint("screen", "#35C2FF") translate([-27, 0, 0.5]) rotate([0, 0, -35]) hull() { translate([0, 20, 0]) cylinder(r = 0.6, h = 0.2); translate([-7, 6, 0]) cylinder(r = 0.6, h = 0.2); translate([7, 6, 0]) cylinder(r = 0.6, h = 0.2); }
+      tint("screen", "#35C2FF") translate([-27, 0, 0.5]) rotate([0, 0, -35]) translate([-2, -8, 0]) cube([4, 16, 0.2]);
+      tint("screen", "#FFD23C") translate([8, 14, 0.3]) cube([20, 9, 0.2]);
+      tint("screen", "#232B38") translate([8, 6, 0.3]) cube([44, 4, 0.2]);
+      tint("screen", "#FFD23C") translate([8, 6, 0.4]) cube([29, 4, 0.2]);
+      tint("screen", "#1A202A") translate([8, -12, 0.3]) cube([44, 14, 0.2]);
+      for (k = [0 : 2]) tint("screen", "#232B38") translate([8 + k * 15, -27, 0.3]) cube([13.5, 8, 0.2]);
+      tint("screen", "#35C2FF") translate([-52, 25, 0.3]) cube([16, 5, 0.2]);
     }
   }
 }
 
 module gps_mock() {
   translate([-hw - 3 - gps_w / 2, 0, cr_t]) {
-    color("#F4F4F2") cylinder(d = 44, h = 12);
-    color("#2A2D33") cylinder(d = 46, h = 2);
+    tint("gpstop", "#F4F4F2") cylinder(d = 44, h = 12);
+    tint("gpsbase", "#2A2D33") cylinder(d = 46, h = 2);
   }
 }
 
 // ---------------------------------------------------------------- views
+
+module lead(i) {   // pigtail from the XIAO beside antenna i to that antenna's connector
+  step = 360 / n_ant;
+  cable([
+    [xiao_r * sin((i + 0.5) * step), xiao_r * cos((i + 0.5) * step), deck_t + 4] * 0.84,
+    [(xiao_r - 22) * sin((i + 0.35) * step), (xiao_r - 22) * cos((i + 0.35) * step), deck_t + 16],
+    [(r_back - 32) * sin((i + 0.12) * step), (r_back - 32) * cos((i + 0.12) * step), z_axis - 4],
+    [(r_back - 22) * sin(i * step), (r_back - 22) * cos(i * step), z_axis]]);
+}
+
+module latches() {   // the four latches, closed over the tablet's corners
+  for (sx = [-1, 1], sy = [-1, 1]) translate([sx * (hw + 4.5), sy * (hd + 4.5), post_h]) rotate([0, 0, atan2(-sy, -sx)]) latch();
+}
 
 module placed_cradle() { translate([0, 0, z_pivot]) rotate([tab_tilt, 0, 0]) children(); }
 
@@ -321,11 +339,7 @@ module assembly(x = 0) {   // x = how far to pull the parts apart
       translate([0, r_back + x * 1.2, z_axis]) ant_board();
     }
     at_xiao(i) translate([0, 0, x * 0.5]) xiao_mock();
-    if (x == 0) cable([   // pigtail from each XIAO to its antenna
-      [xiao_r * sin((i + 0.5) * 360 / n_ant), xiao_r * cos((i + 0.5) * 360 / n_ant), deck_t + 4] * 0.84,
-      [(xiao_r - 22) * sin((i + 0.35) * 360 / n_ant), (xiao_r - 22) * cos((i + 0.35) * 360 / n_ant), deck_t + 16],
-      [(r_back - 32) * sin((i + 0.12) * 360 / n_ant), (r_back - 32) * cos((i + 0.12) * 360 / n_ant), z_axis - 4],
-      [(r_back - 22) * sin(i * 360 / n_ant), (r_back - 22) * cos(i * 360 / n_ant), z_axis]]);
+    if (x == 0) lead(i);
   }
   translate([0, 0, -x * 0.8]) color(c_handle) render(convexity = 6) handle();
   translate([0, 0, x * 0.9]) placed_cradle() {
@@ -333,8 +347,7 @@ module assembly(x = 0) {   // x = how far to pull the parts apart
     translate([0, 0, x * 0.8]) {
       tab5_mock();
       if (gps_shelf) gps_mock();
-      for (sx = [-1, 1], sy = [-1, 1]) translate([sx * (hw + 4.5), sy * (hd + 4.5), post_h + x * 0.4])
-        rotate([0, 0, atan2(-sy, -sx)]) color(c_print2) latch();
+      translate([0, 0, x * 0.4]) color(c_print2) latches();
     }
   }
 }
