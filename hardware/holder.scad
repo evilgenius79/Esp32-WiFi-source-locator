@@ -8,7 +8,7 @@
 // Open this file in OpenSCAD, set `part`, press F6, then export as STL.
 // Or run hardware/build.sh to export everything.
 //
-// ant_w_back and ant_t are as measured on the owner's antenna boards (50 mm,
+// ant_w_back and ant_t are as measured on the antenna boards used (50 mm,
 // 2 mm). ant_len and ant_w_front are estimates from a product photo; they only
 // change the pictures, not the printed parts.
 
