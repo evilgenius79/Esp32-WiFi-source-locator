@@ -67,6 +67,15 @@ static void sendModeAll() {
 // Once a second: look for nodes, drop dead ones, and (re)send everyone the
 // current orders so a node that rebooted or was just plugged in falls in line.
 static void discover(uint32_t now) {
+  // Some "I2C hubs" are really multiplexers (TCA9548A / PCA9548A, as in M5Stack's
+  // PaHUB): they pass nothing until a channel is selected. Switch every channel
+  // on, so such a board behaves like a plain splitter. Nothing answers at these
+  // addresses on a plain hub, and the write is simply ignored.
+  for (uint8_t mux = 0x70; mux <= 0x77; mux++) {
+    Wire.beginTransmission(mux);
+    Wire.write(0xFF);
+    Wire.endTransmission(true);
+  }
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     app::Node& n = A.nodes[i];
     const uint8_t cmd[1] = {WSL_CMD_GET_STATUS};

@@ -3945,6 +3945,10 @@ All the XIAOs share four wires to the Tab5's **Port A**, the red Grove socket.
 - A scrap of stripboard with four tracks makes a tidy junction: four short
   wires from each XIAO, and one four-wire lead up the centre column to the
   tablet.
+- A Grove I2C hub works in place of the stripboard. You need seven
+  connections: six XIAOs and the Tab5. Multiplexer-type hubs (TCA9548A or
+  PCA9548A, such as M5Stack's PaHUB) are handled too: the Tab5 switches all
+  their channels on.
 - Keep the wiring short, under about 50 cm in total.
 - If no nodes appear, swap the SDA and SCL wires. Cable colours differ between
   brands, and swapping them does no harm.
