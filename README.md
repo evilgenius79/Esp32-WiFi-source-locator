@@ -3951,8 +3951,12 @@ All the XIAOs share four wires to the Tab5's **Port A**, the red Grove socket.
 - If the *Errors* column on the Nodes tab keeps climbing, add a 4.7 kOhm
   pull-up resistor from SDA to 3V3 and another from SCL to 3V3. Any XIAO's 3V3
   pin will do.
-- Six XIAOs draw roughly 0.6 A. If nodes reset or drop out, power them from a
-  separate 5 V supply with the grounds joined.
+- Six XIAOs draw roughly 0.5 A at 5 V while listening. On the Tab5's own
+  battery (14.8 Wh) that should give very roughly 2 to 3 hours; this is an
+  estimate, not a measurement. The nodes start their radios one after another to
+  keep the start-up surge small. A 470 to 1000 uF capacitor across 5V and GND
+  at the junction helps too. If nodes still reset or drop out, power them from
+  a separate 5 V supply, such as a USB power bank, with the grounds joined.
 - A XIAO's 5V pin is wired straight to its USB socket. Disconnect a node's 5V
   wire before plugging it into a computer.
 

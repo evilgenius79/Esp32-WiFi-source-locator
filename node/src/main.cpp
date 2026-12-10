@@ -403,6 +403,13 @@ void setup() {
   prefs.begin("wsl", false);
   nodeId = prefs.getUChar("id", NODE_ID) % WSL_MAX_WIRED;
 
+#if !NODE_REMOTE
+  // The Tab5 switches all the wired nodes on at the same moment, and starting
+  // the radio takes a short burst of current (around 0.3 A each). Take turns,
+  // so the Tab5's 5 V output sees one burst at a time instead of all of them.
+  delay(nodeId * 300);
+#endif
+
 #if defined(USE_EXT_ANTENNA) && CONFIG_IDF_TARGET_ESP32C6
   // XIAO ESP32-C6: route the radio to the U.FL connector instead of the ceramic antenna.
   pinMode(WIFI_ENABLE, OUTPUT);
