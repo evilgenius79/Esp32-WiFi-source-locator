@@ -3942,6 +3942,10 @@ All the XIAOs share four wires to the Tab5's **Port A**, the red Grove socket.
 | G53 (SDA) | D4 (SDA) |
 | G54 (SCL) | D5 (SCL) |
 
+- **All four wires on one edge of the XIAO:** D4 and D5 are on the opposite
+  edge from 5V and GND. To keep the wiring to one side, build the nodes with
+  `-DSAME_SIDE_WIRING` added to the flags and use **D10 for SDA and D8 for SCL**
+  instead. Skip D9, which sits between them: on the XIAO C3 it is the BOOT pin.
 - A scrap of stripboard with four tracks makes a tidy junction: four short
   wires from each XIAO, and one four-wire lead up the centre column to the
   tablet.

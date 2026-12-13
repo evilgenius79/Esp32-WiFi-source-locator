@@ -6,6 +6,7 @@
 // remote nodes, and only when remote nodes are in use.
 //
 // Wired build:  I2C slave on the XIAO's SDA/SCL pins (D4/D5), polled by the Tab5.
+//               Build with -DSAME_SIDE_WIRING to use D10/D8 instead (see below).
 // Remote build (-DNODE_REMOTE=1): no wires; takes its orders from, and reports
 // to, a wired relay node over ESP-NOW.
 #include <Arduino.h>
@@ -23,6 +24,23 @@
 #endif
 #ifndef NODE_REMOTE
 #define NODE_REMOTE 0
+#endif
+
+// I2C pins. By default the XIAO's labelled SDA and SCL pins, D4 and D5, which
+// are on the opposite edge from 5V and GND. -DSAME_SIDE_WIRING moves them to
+// D10 (SDA) and D8 (SCL), on the same edge as 5V and GND, so all four wires
+// leave one side of the board. D9 is skipped on purpose: on the XIAO C3 it is
+// the BOOT pin, and a busy bus line there can stop the board from starting.
+// -DNODE_SDA_PIN=.. and -DNODE_SCL_PIN=.. pick any other pair.
+#if defined(SAME_SIDE_WIRING) && !defined(NODE_SDA_PIN) && !defined(NODE_SCL_PIN)
+#define NODE_SDA_PIN D10
+#define NODE_SCL_PIN D8
+#endif
+#ifndef NODE_SDA_PIN
+#define NODE_SDA_PIN SDA
+#endif
+#ifndef NODE_SCL_PIN
+#define NODE_SCL_PIN SCL
 #endif
 
 #define MAX_DEVICES   96
@@ -361,7 +379,7 @@ static void onI2cRequest() {
 static void printInfo() {
   Serial.printf("WiFi Source Locator node  role=%s id=%u", NODE_REMOTE ? "remote" : "wired", nodeId);
 #if !NODE_REMOTE
-  Serial.printf(" i2c=0x%02X sda=%d scl=%d", WSL_I2C_BASE + nodeId, SDA, SCL);
+  Serial.printf(" i2c=0x%02X sda=GPIO%d scl=GPIO%d", WSL_I2C_BASE + nodeId, (int)NODE_SDA_PIN, (int)NODE_SCL_PIN);
 #endif
   uint8_t cnt = 0;
   for (auto& d : devices) cnt += d.used;
@@ -440,7 +458,7 @@ void setup() {
   Wire.setBufferSize(sizeof(WslDevResp) + 8);
   Wire.onReceive(onI2cReceive);
   Wire.onRequest(onI2cRequest);
-  Wire.begin((uint8_t)(WSL_I2C_BASE + nodeId), SDA, SCL, 0);
+  Wire.begin((uint8_t)(WSL_I2C_BASE + nodeId), NODE_SDA_PIN, NODE_SCL_PIN, 0);
 #endif
   printInfo();
 }
