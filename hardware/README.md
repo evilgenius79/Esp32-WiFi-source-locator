@@ -87,8 +87,10 @@ The latch screws cut their own thread in the plastic; do not overtighten them.
 4. **Pigtails.** Connect each XIAO to the antenna clockwise-before it, so the
    XIAO in the bay between antennas 0 and 1 serves antenna 0. Give that XIAO
    node id 0, and so on round.
-5. **Wiring.** Run the shared power and I2C wires from the XIAOs through the
-   windows at the foot of the column and up inside it.
+5. **Wiring.** Fix the splitter board or stripboard to the centre column with a
+   cable tie and run four short wires from each XIAO to it. Take the lead to
+   the tablet through a window at the foot of the column and up inside it. The
+   [main README](../README.md#3-wire-it) shows which pads to use.
 6. **Cradle.** Slide four nuts into the slots near the top of the column. The
    column top is cut at an angle: the high side is the front. Put the cradle on
    with the GPS shelf to the left (seen from where you stand) and fix it with

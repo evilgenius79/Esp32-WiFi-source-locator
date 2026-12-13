@@ -3874,7 +3874,9 @@ For the build shown here, with six antennas:
 | 6 | U.FL to SMA lead, 10 to 15 cm | XIAO to antenna |
 | 1 | Printed holder | Five part designs, 13 pieces. See [hardware/](hardware/README.md). |
 | 24 | M3 x 12 screws, 20 M3 nuts, 6 small cable ties | 20 screws cap or pan head, 4 countersunk |
-| | Hook-up wire and a scrap of stripboard | For the four shared wires |
+| 1 | I2C splitter board, or a scrap of stripboard | The junction for the four shared wires. A plain pin-header "I2C expansion board" with a Grove socket is ideal. |
+| | Thin hook-up wire, heat-shrink tube | Solder the joints; push-on jumper sockets work loose in a handheld |
+| 1 | Capacitor, 470 to 1000 uF, 10 V or more | Optional. Across 5V and GND at the junction. |
 | 0-1 | GPS, GNSS or RTK receiver with a 3.3 V serial output | Optional. See [GPS receiver](#gps-receiver-optional). |
 | 0-8 | Extra XIAOs and USB power banks | Optional remote nodes for the map |
 
@@ -3903,70 +3905,105 @@ different size, change two numbers in
 
 ### 2. Flash the firmware
 
-Install [PlatformIO](https://platformio.org/install/cli). Each node needs its
-own id: 0 for the node that serves the front antenna, then 1, 2, 3... clockwise
-seen from above. Pick the environment for the board: `c3`, `s3` or `c6`.
+Install [PlatformIO](https://platformio.org/install/cli). Flash and label the
+XIAOs before you solder them in.
+
+Each node needs its own id: 0 for the node that serves the front antenna, then
+1, 2, 3... clockwise seen from above. Pick the environment for the board:
+`c3`, `s3` or `c6`.
 
 ```sh
 cd node
 PLATFORMIO_BUILD_FLAGS="-DNODE_ID=0" pio run -e c3 -t upload
 PLATFORMIO_BUILD_FLAGS="-DNODE_ID=1" pio run -e c3 -t upload
-PLATFORMIO_BUILD_FLAGS="-DNODE_ID=2" pio run -e s3 -t upload
-PLATFORMIO_BUILD_FLAGS="-DNODE_ID=3 -DUSE_EXT_ANTENNA" pio run -e c6 -t upload
 # ...and so on up to id 5
 
 cd ../tab5
 pio run -t upload
 ```
 
-- **XIAO C6:** it starts on its built-in antenna. Add `-DUSE_EXT_ANTENNA`, as
-  in the example, to switch it to the U.FL connector.
+Add these to the flags where they apply. Every flag goes inside the same quotes
+as the id, for example `"-DNODE_ID=0 -DSAME_SIDE_WIRING"`.
+
+| Flag | When |
+| --- | --- |
+| `-DSAME_SIDE_WIRING` | You wire the data lines to D10 and D8 (see step 3). All the nodes must match. |
+| `-DUSE_EXT_ANTENNA` | XIAO C6 only. It starts on its built-in antenna; this switches it to the U.FL connector. |
+
 - **Windows PowerShell:** set the flags first with
   `$env:PLATFORMIO_BUILD_FLAGS="-DNODE_ID=1"`.
-- **Changing an id later:** it is stored on the node. Open
-  `pio device monitor`, type `id 2` and press Enter. `info` shows the id, I2C
-  address and pins.
+- **Checking or changing a node later:** open `pio device monitor`. Typing
+  `info` shows the node's id, I2C address and data pins. Typing `id 2` changes
+  the id, which is stored on the node.
 - **Tab5 will not accept an upload:** hold its reset button for about two
   seconds until the LED blinks quickly, then try again.
 
 ### 3. Wire it
 
-All the XIAOs share four wires to the Tab5's **Port A**, the red Grove socket.
+All the XIAOs share four wires to the Tab5's **Port A**, the red Grove socket:
+5V, GND and two data lines. The Tab5's battery powers everything through them.
 
 ![Wiring diagram: six XIAO nodes in parallel on four wires to the Tab5, and two wires to an optional GPS receiver](docs/wiring.svg)
 
-| Tab5 Port A | XIAO pin |
-| --- | --- |
-| 5V | 5V |
-| GND | GND |
-| G53 (SDA) | D4 (SDA) |
-| G54 (SCL) | D5 (SCL) |
+#### Which XIAO pads
 
-- **All four wires on one edge of the XIAO:** D4 and D5 are on the opposite
-  edge from 5V and GND. To keep the wiring to one side, build the nodes with
-  `-DSAME_SIDE_WIRING` added to the flags and use **D10 for SDA and D8 for SCL**
-  instead. Skip D9, which sits between them: on the XIAO C3 it is the BOOT pin.
-- A scrap of stripboard with four tracks makes a tidy junction: four short
-  wires from each XIAO, and one four-wire lead up the centre column to the
-  tablet.
-- A Grove I2C hub works in place of the stripboard. You need seven
-  connections: six XIAOs and the Tab5. Multiplexer-type hubs (TCA9548A or
-  PCA9548A, such as M5Stack's PaHUB) are handled too: the Tab5 switches all
-  their channels on.
-- Keep the wiring short, under about 50 cm in total.
-- If no nodes appear, swap the SDA and SCL wires. Cable colours differ between
-  brands, and swapping them does no harm.
-- If the *Errors* column on the Nodes tab keeps climbing, add a 4.7 kOhm
-  pull-up resistor from SDA to 3V3 and another from SCL to 3V3. Any XIAO's 3V3
-  pin will do.
-- Six XIAOs draw roughly 0.5 A at 5 V while listening. On the Tab5's own
-  battery (14.8 Wh) that should give very roughly 2 to 3 hours; this is an
-  estimate, not a measurement. The nodes start their radios one after another to
-  keep the start-up surge small. A 470 to 1000 uF capacitor across 5V and GND
-  at the junction helps too. If nodes still reset or drop out, power them from
-  a separate 5 V supply, such as a USB power bank, with the grounds joined.
-- A XIAO's 5V pin is wired straight to its USB socket. Disconnect a node's 5V
-  wire before plugging it into a computer.
+There are two ways to connect the data lines. Pick one and use it for every
+node.
+
+![Top view of a XIAO showing the pads used by the standard wiring and by the one-edge wiring](docs/xiao_pins.svg)
+
+| | Standard | One edge |
+| --- | --- | --- |
+| 5V | 5V | 5V |
+| GND | GND | GND |
+| SDA (Tab5 G53) | D4 | D10 |
+| SCL (Tab5 G54) | D5 | D8 |
+| Build flag | none | `-DSAME_SIDE_WIRING` |
+
+**One edge** puts all four wires on the same side of the board as 5V and GND,
+which makes for a neater harness. Leave the 3V3 and D9 pads empty. D9 is the
+BOOT pin on the XIAO C3: a bus line there can stop the board from starting.
+
+Connect the splitter's power rail to the XIAO's **5V** pad, never to 3V3.
+
+#### The junction
+
+- Put a splitter board or a piece of stripboard at the centre of the hub, so
+  every XIAO gets four short wires of about the same length. A cable tie around
+  the centre column holds it. One lead then goes through a window at the foot
+  of the column and up inside it to the tablet.
+- Keep the total wiring under about 50 cm.
+- Multiplexer-type hubs (TCA9548A or PCA9548A, such as M5Stack's PaHUB) work
+  too: the Tab5 switches all their channels on.
+- Solder the joints and sleeve them with heat-shrink. Thin stranded wire copes
+  best with movement. Enamelled wire of 0.25 to 0.3 mm also works if you strip
+  it fully, fix it down, and take care to tell the 24 identical wires apart.
+- Support the wires a centimetre back from each joint with a cable tie, glue or
+  UV resin, so they do not flex where the solder ends.
+
+#### Power
+
+- Six XIAOs draw roughly 0.5 A at 5 V while listening. On the Tab5's own battery
+  (14.8 Wh) expect very roughly 2 to 3 hours. That is an estimate, not a
+  measurement.
+- The nodes start their radios one after another to keep the switch-on surge
+  small. A 470 to 1000 uF capacitor across 5V and GND at the junction helps
+  too. Mind its polarity.
+- If nodes still reset or drop out, feed their 5V from a USB power bank instead,
+  with its ground joined to the Tab5's.
+- **Unplug the Tab5's cable from the junction before connecting any XIAO to a
+  computer.** A XIAO's 5V pad is joined to its USB socket, so otherwise the
+  computer feeds 5 V back into the tablet.
+
+#### Before you solder all six
+
+1. With only the Tab5 connected and running the firmware, measure the junction:
+   5V should read about +5 V against GND.
+2. Wire one XIAO and check it appears on the Nodes tab. If it does not, swap its
+   SDA and SCL wires; that does no harm. Then wire the rest the same way.
+3. If the *Errors* column on the Nodes tab keeps climbing later, add a 4.7 kOhm
+   pull-up resistor from SDA to 3V3 and another from SCL to 3V3. Any XIAO's 3V3
+   pad will do.
 
 ### 4. First power-up
 
@@ -4109,6 +4146,7 @@ remote node send short broadcast packets on the target's channel.
 | `test/` | Unit tests that run on a PC |
 | `hardware/` | The printable holder: OpenSCAD model, print files, assembly notes |
 | `hardware/viewer/`, `docs/viewer/` | Source and output of the interactive 3D viewer |
+| `docs/make_diagrams.py` | Draws the wiring and pin diagrams |
 
 ```sh
 # Unit tests

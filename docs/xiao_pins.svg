@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 430" width="860" height="430" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title>Which XIAO pads to use: standard wiring (D4, D5) and one-edge wiring (D10, D8)</title>
+<rect x="1" y="1" width="858" height="428" rx="14" fill="#FFFFFF" stroke="#C5CDD8"/>
+<text x="215" y="40" text-anchor="middle" font-size="18" font-weight="600" fill="#17202B">Standard</text>
+<text x="215" y="60" text-anchor="middle" font-size="12.5" font-weight="400" fill="#586474">no extra flag</text>
+<rect x="140.0" y="96" width="150" height="232" rx="12" fill="#20242A"/>
+<rect x="187" y="82" width="56" height="44" rx="6" fill="#C9CDD2" stroke="#17202B"/>
+<text x="215" y="108" text-anchor="middle" font-size="11" font-weight="600" fill="#17202B">USB</text>
+<rect x="179" y="174" width="72" height="70" rx="4" fill="#C9CDD2"/>
+<circle cx="196.0" cy="306" r="7" fill="#C9A227"/>
+<text x="208.0" y="310" text-anchor="start" font-size="10.5" font-weight="400" fill="#C9CDD2">antenna</text>
+<circle cx="140.0" cy="130" r="6" fill="#C9A227"/>
+<text x="154.0" y="134" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D0</text>
+<circle cx="140.0" cy="160" r="6" fill="#C9A227"/>
+<text x="154.0" y="164" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D1</text>
+<circle cx="140.0" cy="190" r="6" fill="#C9A227"/>
+<text x="154.0" y="194" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D2</text>
+<circle cx="140.0" cy="220" r="6" fill="#C9A227"/>
+<text x="154.0" y="224" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D3</text>
+<polyline points="140.0,250 76.0,250" fill="none" stroke="#2A6BD6" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="140.0" cy="250" r="7" fill="#2A6BD6" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="68.0" y="254" text-anchor="end" font-size="13" font-weight="600" fill="#17202B">SDA</text>
+<text x="154.0" y="254" text-anchor="start" font-size="11.5" font-weight="600" fill="#FFFFFF">D4</text>
+<polyline points="140.0,280 76.0,280" fill="none" stroke="#C98300" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="140.0" cy="280" r="7" fill="#C98300" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="68.0" y="284" text-anchor="end" font-size="13" font-weight="600" fill="#17202B">SCL</text>
+<text x="154.0" y="284" text-anchor="start" font-size="11.5" font-weight="600" fill="#FFFFFF">D5</text>
+<circle cx="140.0" cy="310" r="6" fill="#C9A227"/>
+<text x="154.0" y="314" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D6</text>
+<polyline points="290.0,130 354.0,130" fill="none" stroke="#D5352B" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="290.0" cy="130" r="7" fill="#D5352B" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="362.0" y="134" text-anchor="start" font-size="13" font-weight="600" fill="#17202B">5V</text>
+<text x="276.0" y="134" text-anchor="end" font-size="11.5" font-weight="600" fill="#FFFFFF">5V</text>
+<polyline points="290.0,160 354.0,160" fill="none" stroke="#1F2630" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="290.0" cy="160" r="7" fill="#1F2630" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="362.0" y="164" text-anchor="start" font-size="13" font-weight="600" fill="#17202B">GND</text>
+<text x="276.0" y="164" text-anchor="end" font-size="11.5" font-weight="600" fill="#FFFFFF">GND</text>
+<circle cx="290.0" cy="190" r="6" fill="#C9A227"/>
+<text x="276.0" y="194" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">3V3</text>
+<circle cx="290.0" cy="220" r="6" fill="#C9A227"/>
+<text x="276.0" y="224" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">D10</text>
+<circle cx="290.0" cy="250" r="6" fill="#C9A227"/>
+<text x="276.0" y="254" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">D9</text>
+<circle cx="290.0" cy="280" r="6" fill="#C9A227"/>
+<text x="276.0" y="284" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">D8</text>
+<circle cx="290.0" cy="310" r="6" fill="#C9A227"/>
+<text x="276.0" y="314" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">D7</text>
+<text x="645" y="40" text-anchor="middle" font-size="18" font-weight="600" fill="#17202B">One edge</text>
+<text x="645" y="60" text-anchor="middle" font-size="12.5" font-weight="400" fill="#586474">build with -DSAME_SIDE_WIRING</text>
+<rect x="570.0" y="96" width="150" height="232" rx="12" fill="#20242A"/>
+<rect x="617" y="82" width="56" height="44" rx="6" fill="#C9CDD2" stroke="#17202B"/>
+<text x="645" y="108" text-anchor="middle" font-size="11" font-weight="600" fill="#17202B">USB</text>
+<rect x="609" y="174" width="72" height="70" rx="4" fill="#C9CDD2"/>
+<circle cx="626.0" cy="306" r="7" fill="#C9A227"/>
+<text x="638.0" y="310" text-anchor="start" font-size="10.5" font-weight="400" fill="#C9CDD2">antenna</text>
+<circle cx="570.0" cy="130" r="6" fill="#C9A227"/>
+<text x="584.0" y="134" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D0</text>
+<circle cx="570.0" cy="160" r="6" fill="#C9A227"/>
+<text x="584.0" y="164" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D1</text>
+<circle cx="570.0" cy="190" r="6" fill="#C9A227"/>
+<text x="584.0" y="194" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D2</text>
+<circle cx="570.0" cy="220" r="6" fill="#C9A227"/>
+<text x="584.0" y="224" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D3</text>
+<circle cx="570.0" cy="250" r="6" fill="#C9A227"/>
+<text x="584.0" y="254" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D4</text>
+<circle cx="570.0" cy="280" r="6" fill="#C9A227"/>
+<text x="584.0" y="284" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D5</text>
+<circle cx="570.0" cy="310" r="6" fill="#C9A227"/>
+<text x="584.0" y="314" text-anchor="start" font-size="11.5" font-weight="400" fill="#9AA4B2">D6</text>
+<polyline points="720.0,130 784.0,130" fill="none" stroke="#D5352B" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="720.0" cy="130" r="7" fill="#D5352B" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="792.0" y="134" text-anchor="start" font-size="13" font-weight="600" fill="#17202B">5V</text>
+<text x="706.0" y="134" text-anchor="end" font-size="11.5" font-weight="600" fill="#FFFFFF">5V</text>
+<polyline points="720.0,160 784.0,160" fill="none" stroke="#1F2630" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="720.0" cy="160" r="7" fill="#1F2630" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="792.0" y="164" text-anchor="start" font-size="13" font-weight="600" fill="#17202B">GND</text>
+<text x="706.0" y="164" text-anchor="end" font-size="11.5" font-weight="600" fill="#FFFFFF">GND</text>
+<circle cx="720.0" cy="190" r="6" fill="#C9A227"/>
+<text x="706.0" y="194" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">3V3</text>
+<polyline points="720.0,220 784.0,220" fill="none" stroke="#2A6BD6" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="720.0" cy="220" r="7" fill="#2A6BD6" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="792.0" y="224" text-anchor="start" font-size="13" font-weight="600" fill="#17202B">SDA</text>
+<text x="706.0" y="224" text-anchor="end" font-size="11.5" font-weight="600" fill="#FFFFFF">D10</text>
+<circle cx="720.0" cy="250" r="6" fill="#C9A227"/>
+<text x="706.0" y="254" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">D9</text>
+<polyline points="720.0,280 784.0,280" fill="none" stroke="#C98300" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="720.0" cy="280" r="7" fill="#C98300" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="792.0" y="284" text-anchor="start" font-size="13" font-weight="600" fill="#17202B">SCL</text>
+<text x="706.0" y="284" text-anchor="end" font-size="11.5" font-weight="600" fill="#FFFFFF">D8</text>
+<circle cx="720.0" cy="310" r="6" fill="#C9A227"/>
+<text x="706.0" y="314" text-anchor="end" font-size="11.5" font-weight="400" fill="#9AA4B2">D7</text>
+<text x="430" y="372" text-anchor="middle" font-size="12.5" font-weight="400" fill="#586474">Seen from above, with the USB socket at the top. The pad order is the same on the XIAO C3, S3 and C6.</text>
+<text x="430" y="394" text-anchor="middle" font-size="12.5" font-weight="400" fill="#586474">One edge: leave 3V3 and D9 empty. D9 is the BOOT pin on the C3, so it must not carry a bus line.</text>
+</svg>
