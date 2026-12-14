@@ -1,0 +1,46 @@
+#!/bin/sh
+# Builds ready-to-flash firmware files into firmware/ (not kept in git):
+#
+#   node0-xiao-c3-one-edge.bin ... node5-...   one file per sensor node id
+#   tab5.bin                                    the M5Stack Tab5
+#
+# Every file is a complete image. Flash it at address 0x0, for example with
+#   esptool --chip esp32c3 write-flash 0x0 firmware/node0-xiao-c3-one-edge.bin
+# or with a browser-based flasher.
+#
+#   tools/build_firmware.sh                              six XIAO C3 nodes, one-edge wiring (D10/D8)
+#   BOARD=s3 WIRING=standard NODES=4 tools/build_firmware.sh
+#
+# BOARD is c3, s3 or c6. WIRING is one-edge (D10/D8) or standard (D4/D5).
+set -e
+cd "$(dirname "$0")/.."
+BOARD=${BOARD:-c3}
+WIRING=${WIRING:-one-edge}
+NODES=${NODES:-6}
+PIO_HOME=${PLATFORMIO_CORE_DIR:-$HOME/.platformio}
+ESPTOOL="python3 $PIO_HOME/packages/tool-esptoolpy/esptool.py"
+BOOT_APP0="$PIO_HOME/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
+
+case "$WIRING" in
+  one-edge) EXTRA="-DSAME_SIDE_WIRING" ;;
+  standard) EXTRA="" ;;
+  *) echo "WIRING must be one-edge or standard"; exit 1 ;;
+esac
+[ "$BOARD" = "c6" ] && EXTRA="$EXTRA -DUSE_EXT_ANTENNA"   # the C6 has to be told to use its U.FL connector
+
+mkdir -p firmware
+merge() {   # chip, bootloader offset, build dir, output
+  $ESPTOOL --chip "$1" merge-bin -o "$4" \
+    "$2" "$3/bootloader.bin" 0x8000 "$3/partitions.bin" 0xe000 "$BOOT_APP0" 0x10000 "$3/firmware.bin" >/dev/null
+  echo "$4"
+}
+
+id=0
+while [ "$id" -lt "$NODES" ]; do
+  (cd node && PLATFORMIO_BUILD_FLAGS="-DNODE_ID=$id $EXTRA" pio run -e "$BOARD" >/dev/null 2>&1) || { echo "node build failed (id $id)"; exit 1; }
+  merge "esp32$BOARD" 0x0 "node/.pio/build/$BOARD" "firmware/node$id-xiao-$BOARD-$WIRING.bin"
+  id=$((id + 1))
+done
+
+(cd tab5 && pio run >/dev/null 2>&1) || { echo "Tab5 build failed"; exit 1; }
+merge esp32p4 0x2000 tab5/.pio/build/tab5 firmware/tab5.bin

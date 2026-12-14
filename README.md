@@ -4155,6 +4155,10 @@ g++ -std=c++17 -Wall -I common test/test_locate.cpp -o /tmp/test_locate && /tmp/
 # Screen preview (after one `pio run` in tab5/); writes images to tab5/sim/out
 tab5/sim/build.sh
 
+# Ready-to-flash firmware files in firmware/, one per node id plus the Tab5.
+# Each is a complete image to write at address 0x0 with esptool or a browser flasher.
+tools/build_firmware.sh
+
 # Print files, pictures and the 3D viewer, after changing hardware/holder.scad
 hardware/build.sh
 
