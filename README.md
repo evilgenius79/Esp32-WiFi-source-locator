@@ -28,8 +28,8 @@ This is a new project. Please read this before you buy parts.
 
 | Part | State |
 | --- | --- |
-| Printed holder | Printed and assembled once. The antennas, tablet, cradle and handle fit. The XIAO bays have not been tried with real boards yet. |
-| Firmware for the XIAO nodes and the Tab5 | Compiles for the XIAO ESP32-C3, -S3, -C6 and the Tab5. **It has not yet run on real hardware**, so expect some bring-up work. |
+| Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit. |
+| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. The Tab5 finds all six and the Scan screen lists real networks and clients. **Hunt, Map, GPS and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
 | Locating maths, 802.11 frame parser, GPS parser | Unit-tested on a PC. |
 | Screens | Checked in a PC preview with simulated signals. |
 
@@ -4007,12 +4007,13 @@ Connect the splitter's power rail to the XIAO's **5V** pad, never to 3V3.
 
 ### 4. First power-up
 
-Because the firmware has not run on hardware yet, check these in order:
+The firmware is young, so check these in order:
 
 1. The Tab5 shows the Scan screen in landscape. If it says "No sensor nodes
    found", check the wiring notes above.
-2. The Nodes tab lists every node with the right board type and *Errors* near
-   zero.
+2. The Nodes tab lists every node with the right board type. *Errors* counts
+   every exchange that had to be repeated; a few now and then are normal, a
+   number that climbs steadily on one node points at that node's wiring.
 3. Scan fills with your own access point within a few seconds.
 4. Hunt your own access point from a few metres away. Every antenna should show
    a reading, and *Frames/s* should be around 10 or more.
@@ -4128,6 +4129,9 @@ only power.
 cd node
 PLATFORMIO_BUILD_FLAGS="-DNODE_ID=0" pio run -e c3_remote -t upload   # shows up as R0
 ```
+
+Then switch **Remote nodes** on, on the Nodes tab. It is off by default, and
+while it is off the handheld never transmits anything.
 
 A remote node finds the handheld by itself when you start tracking a target,
 and appears on the Map and Nodes tabs. Drag it on the map to where it really

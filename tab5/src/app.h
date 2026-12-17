@@ -6,6 +6,7 @@
 #pragma once
 #include <M5GFX.h>
 #include <stdint.h>
+#include <array>
 #include <vector>
 
 #include "wsl_locate.h"
@@ -45,6 +46,7 @@ struct Dev {
   int8_t rssi[WSL_MAX_WIRED];
   uint32_t seenMs[WSL_MAX_WIRED];
   int8_t best = -128;
+  int8_t sortRssi = -128;   // `best`, but only moved in steps of 3 dB so rows hold still
   uint32_t lastMs = 0;
 };
 
@@ -67,6 +69,8 @@ struct App {
   Screen screen = SCR_SCAN;
   Node nodes[WSL_MAX_NODES];
   bool anglesCustom = false;
+  uint8_t ringN = 0;       // antennas in the ring; it grows as nodes appear, never shrinks by itself
+  bool remotes = false;    // remote (ESP-NOW) nodes in use: makes one wired node transmit beacons
 
   // Scan
   std::vector<Dev> devs;
@@ -76,6 +80,8 @@ struct App {
   bool hasSel = false;
   uint8_t selMac[6] = {0};
   uint32_t lastSortMs = 0;
+  uint32_t scanHoldMs = 0;       // time spent tracking: the scan list does not age meanwhile
+  std::vector<std::array<uint8_t, 6>> rowMacs;   // which device each drawn row is
 
   // Target
   bool hasTarget = false;
@@ -132,12 +138,19 @@ struct App {
   char toast[80] = {0};
   uint32_t toastUntil = 0;
   uint32_t lastTickMs = 0;
+  uint32_t lastTouchMs = 0;
   bool prefsDirty = false;
+
+  // Timing, filled in by the hardware layer and shown on the Nodes screen.
+  struct Perf {
+    uint16_t drawMs = 0, pushMs = 0, fps = 0, busPct = 0;
+  } perf;
 
   App();
 };
 
 // --- data in
+void busStuck(App& a, uint32_t now);   // the node bus is jammed (a line held low)
 void mergeDevice(App& a, int node, const WslDevEntry& e, uint32_t now);
 void setSsid(App& a, const uint8_t* mac, const char* ssid, int len);
 void feedTrack(App& a, int node, uint32_t count, int32_t sum, uint32_t now);

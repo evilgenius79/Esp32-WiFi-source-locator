@@ -7,6 +7,7 @@
 #include <Preferences.h>
 #include <Wire.h>
 #include <driver/gpio.h>
+#include <esp_log.h>
 
 #include "app.h"
 
@@ -16,6 +17,102 @@ static app::App A;
 static M5Canvas canvas(&M5.Display);
 static bool useCanvas = false;
 static Preferences prefs;
+
+// ---------------------------------------------------------------- screen and touch
+//
+// The Tab5's panel is a portrait framebuffer. Pushing a landscape canvas to it
+// goes through a per-pixel rotated copy, which takes long enough that a main
+// loop which also reads the touch panel misses most quick taps. So:
+//  - the canvas is kept in the panel's own layout and pixel format and drawn
+//    into rotated, which turns the push into a plain block copy;
+//  - the touch panel is read by its own task and taps are queued for the loop.
+
+static int landRot = 0, nativeRot = 0;   // screen rotation in use / the one that needs no rotating
+static bool fastPush = false;
+static SemaphoreHandle_t gfxLock;        // held while the screen rotation is switched for a push
+
+struct TouchEvt {
+  int16_t x, y;
+  uint8_t down;
+};
+static QueueHandle_t touchQ;
+
+static void touchTask(void*) {
+  bool wasDown = false;
+  int lx = -1, ly = -1;
+  uint32_t lastContact = 0;
+  for (;;) {
+    xSemaphoreTake(gfxLock, portMAX_DELAY);   // positions are in screen coordinates
+    M5.update();
+    const auto t = M5.Touch.getDetail();
+    bool down = M5.Touch.getCount() > 0 && t.isPressed();
+    const int x = t.x, y = t.y;
+    xSemaphoreGive(gfxLock);
+
+    // A finger counts as lifted only after 40 ms without contact, so a single
+    // empty reading in the middle of a press or a drag does not split it.
+    const uint32_t ms = millis();
+    const bool contact = down;
+    if (contact) lastContact = ms;
+    else if (wasDown && ms - lastContact < 40) down = true;
+    const bool moved = contact && wasDown && (x != lx || y != ly);
+    if (down != wasDown || moved) {
+      const TouchEvt e = {(int16_t)(contact ? x : lx), (int16_t)(contact ? y : ly), (uint8_t)down};
+      if (xQueueSend(touchQ, &e, 0) == pdTRUE) {   // queue full: try again next time round
+        wasDown = down;
+        lx = e.x;
+        ly = e.y;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(8));
+  }
+}
+
+static void setupScreen() {
+  for (int rot : {3, 1, 0, 2}) {   // landscape, 1280 x 720
+    M5.Display.setRotation(rot);
+    landRot = rot;
+    if (M5.Display.width() > M5.Display.height()) break;
+  }
+  canvas.setPsram(true);
+  canvas.setColorDepth(M5.Display.getColorDepth());   // same pixel format: nothing to convert
+
+  // How the panel itself is turned for this rotation, and the rotation at which
+  // it is not turned at all (same arithmetic as the panel driver).
+  const int off = M5.Display.getPanel()->config().offset_rotation;
+  const int internal = ((landRot + off) & 3) | ((landRot & 4) ^ (off & 4));
+  nativeRot = ((4 - (off & 3)) & 3) | (off & 4);
+  if (internal != 0) {
+    M5.Display.setRotation(nativeRot);
+    const int nw = M5.Display.width(), nh = M5.Display.height();
+    M5.Display.setRotation(landRot);
+    if (canvas.createSprite(nw, nh)) {
+      canvas.setRotation(internal);
+      if (canvas.width() == app::SCREEN_W && canvas.height() == app::SCREEN_H) fastPush = useCanvas = true;
+      else {
+        canvas.deleteSprite();
+        canvas.setRotation(0);
+      }
+    }
+  }
+  if (!useCanvas) useCanvas = canvas.createSprite(app::SCREEN_W, app::SCREEN_H) != nullptr;
+
+  gfxLock = xSemaphoreCreateMutex();
+  touchQ = xQueueCreate(64, sizeof(TouchEvt));
+  xTaskCreatePinnedToCore(touchTask, "touch", 6144, nullptr, 2, nullptr, 0);
+}
+
+static void pushCanvas() {
+  if (!fastPush) {
+    canvas.pushSprite(0, 0);
+    return;
+  }
+  xSemaphoreTake(gfxLock, portMAX_DELAY);
+  M5.Display.setRotation(nativeRot);
+  canvas.pushSprite(0, 0);
+  M5.Display.setRotation(landRot);
+  xSemaphoreGive(gfxLock);
+}
 
 // ---------------------------------------------------------------- I2C bus
 
@@ -28,19 +125,39 @@ static bool busWrite(uint8_t node, const uint8_t* cmd, size_t len) {
   return Wire.endTransmission(true) == 0;
 }
 
+template <typename T> static bool busRead(uint8_t node, uint8_t cmd, T& out) {
+  const size_t got = Wire.requestFrom((uint8_t)(WSL_I2C_BASE + node), sizeof(T), true);
+  const size_t n = Wire.readBytes((uint8_t*)&out, got < sizeof(T) ? got : sizeof(T));
+  while (Wire.available()) Wire.read();
+  return n == sizeof(T) && wsl_check(out, cmd);
+}
+
 // Send a command and read back its fixed-size reply. Anything that does not
-// carry the right magic, command echo and CRC is thrown away and retried once.
+// carry the right magic, command echo and CRC is thrown away. A reply that did
+// not arrive is first asked for again (the node may just have been slow, and
+// its answer is still waiting); only then is the whole command repeated.
+// Every stumble counts as an error for that node, also the ones that recover.
 template <typename T> static bool busGet(uint8_t node, const uint8_t* cmd, size_t len, T& out) {
   for (int attempt = 0; attempt < 2; attempt++) {
-    if (!busWrite(node, cmd, len)) continue;
-    delay(2);   // let the node build its reply
-    const size_t got = Wire.requestFrom((uint8_t)(WSL_I2C_BASE + node), sizeof(T), true);
-    const size_t n = Wire.readBytes((uint8_t*)&out, got < sizeof(T) ? got : sizeof(T));
-    while (Wire.available()) Wire.read();
-    if (n == sizeof(T) && wsl_check(out, cmd[0])) return true;
+    if (busWrite(node, cmd, len)) {
+      delay(2);   // let the node build its reply
+      if (busRead(node, cmd[0], out)) return true;
+      delay(3);
+      if (busRead(node, cmd[0], out)) {
+        if (A.nodes[node].present) A.nodes[node].errors++;
+        return true;
+      }
+    }
+    if (A.nodes[node].present) A.nodes[node].errors++;
   }
-  if (A.nodes[node].present) A.nodes[node].errors++;
   return false;
+}
+
+// True if something acknowledges this address. Unlike a write that carries
+// data, an empty one is not reported by the driver when nobody answers.
+static uint8_t busProbe(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission(true);
 }
 
 static int relayNode() {
@@ -66,18 +183,31 @@ static void sendModeAll() {
 
 // Once a second: look for nodes, drop dead ones, and (re)send everyone the
 // current orders so a node that rebooted or was just plugged in falls in line.
+static bool busStuck = false;        // a line is held low: leave the bus alone for a moment
+static uint32_t busStuckAt = 0;
+
 static void discover(uint32_t now) {
   // Some "I2C hubs" are really multiplexers (TCA9548A / PCA9548A, as in M5Stack's
   // PaHUB): they pass nothing until a channel is selected. Switch every channel
-  // on, so such a board behaves like a plain splitter. Nothing answers at these
-  // addresses on a plain hub, and the write is simply ignored.
+  // on, so such a board behaves like a plain splitter. On a plain hub nothing
+  // answers at these addresses.
+  int timeouts = 0;
   for (uint8_t mux = 0x70; mux <= 0x77; mux++) {
+    const uint8_t err = busProbe(mux);
+    if (err == 5 && ++timeouts >= 2) {   // timing out rather than "nobody there": the bus itself is stuck
+      busStuck = true;
+      busStuckAt = now;
+      app::busStuck(A, now);
+      return;
+    }
+    if (err != 0) continue;
     Wire.beginTransmission(mux);
     Wire.write(0xFF);
     Wire.endTransmission(true);
   }
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     app::Node& n = A.nodes[i];
+    if (!n.present && busProbe(WSL_I2C_BASE + i) != 0) continue;   // nobody at this address
     const uint8_t cmd[1] = {WSL_CMD_GET_STATUS};
     WslStatusResp st;
     if (busGet(i, cmd, 1, st) && st.proto == WSL_PROTO_VERSION) {
@@ -100,7 +230,7 @@ static void pollTrack(uint32_t now) {
     if (r.channel == A.targetCh) app::feedTrack(A, i, r.count, r.sum, now);
   }
   const int relay = relayNode();
-  if (relay < 0) return;
+  if (relay < 0 || !A.remotes) return;
   const uint8_t rc[1] = {WSL_CMD_GET_REMOTE};
   WslRemoteResp rr;
   if (!busGet(relay, rc, 1, rr)) return;
@@ -323,10 +453,10 @@ struct Saved {
   uint32_t magic;
   float cal[WSL_MAX_NODES], angle[WSL_MAX_NODES], mx[WSL_MAX_NODES], my[WSL_MAX_NODES];
   float nExp, mapSize;
-  uint8_t mute, anglesCustom, useGps, originSet;
+  uint8_t mute, anglesCustom, useGps, originSet, ringN, remotes, spare[2];
   double lat0, lon0;
 };
-static constexpr uint32_t SAVED_MAGIC = 0x57534C32;   // "WSL2"
+static constexpr uint32_t SAVED_MAGIC = 0x57534C33;   // "WSL3"
 
 static void loadPrefs() {
   Saved s;
@@ -343,6 +473,8 @@ static void loadPrefs() {
   A.anglesCustom = s.anglesCustom;
   A.useGps = s.useGps;
   A.originSet = s.originSet;
+  A.ringN = s.ringN <= WSL_MAX_WIRED ? s.ringN : 0;
+  A.remotes = s.remotes;
   A.lat0 = s.lat0;
   A.lon0 = s.lon0;
 }
@@ -362,6 +494,8 @@ static void savePrefs() {
   s.anglesCustom = A.anglesCustom;
   s.useGps = A.useGps;
   s.originSet = A.originSet;
+  s.ringN = A.ringN;
+  s.remotes = A.remotes;
   s.lat0 = A.lat0;
   s.lon0 = A.lon0;
   prefs.putBytes("cfg", &s, sizeof(s));
@@ -372,10 +506,10 @@ static void savePrefs() {
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
-  for (int rot : {3, 1, 0, 2}) {   // landscape, 1280 x 720
-    M5.Display.setRotation(rot);
-    if (M5.Display.width() > M5.Display.height()) break;
-  }
+  // Library error messages go out of a 115200 baud serial port that nobody
+  // reads, and whoever prints them waits for it: the I2C driver alone would
+  // stall the loop for a good part of every second reporting empty addresses.
+  esp_log_level_set("*", ESP_LOG_NONE);
   M5.Display.setBrightness(180);
   M5.Speaker.setVolume(96);
 
@@ -385,21 +519,33 @@ void setup() {
   Wire.begin((int)M5.Ex_I2C.getSDA(), (int)M5.Ex_I2C.getSCL(), I2C_FREQ);
   Wire.setTimeOut(20);
 
-  canvas.setPsram(true);
-  canvas.setColorDepth(16);
-  useCanvas = canvas.createSprite(app::SCREEN_W, app::SCREEN_H) != nullptr;
-
   prefs.begin("wsl", false);
   loadPrefs();
+  setupScreen();   // last: starts the touch task
+}
+
+// How often each screen is redrawn when nobody is touching it.
+static uint32_t framePeriodMs() {
+  switch (A.screen) {
+    case app::SCR_HUNT: return 50;
+    case app::SCR_MAP: return 100;
+    case app::SCR_SCAN: return 150;
+    default: return 200;
+  }
 }
 
 void loop() {
   static uint32_t lastDiscover = 0, lastPoll = 0, lastDraw = 0, lastBeep = 0, dirtySince = 0;
-  M5.update();
+  static uint32_t statSince = 0, busUs = 0, frames = 0;
   uint32_t now = millis();
 
+  const uint32_t bus0 = micros();
   const bool trk = app::tracking(A);
-  if (now - lastDiscover >= 1000 || lastDiscover == 0) {
+  if (busStuck && now - busStuckAt >= 2000) busStuck = false;
+  const bool busOk = !busStuck;
+  if (!busOk) {
+    // wait it out
+  } else if (now - lastDiscover >= 1000 || lastDiscover == 0) {
     lastDiscover = now;
     discover(now);
   } else {   // target, channel or mode changed: tell the nodes right away
@@ -408,28 +554,50 @@ void loop() {
     if (memcmp(&want, &sentMode, sizeof(want)) != 0) sendModeAll();
   }
 
-  if (now - lastPoll >= (trk ? 100u : 120u)) {
+  if (busOk && now - lastPoll >= (trk ? 100u : 120u)) {
     lastPoll = now;
     if (trk) pollTrack(now);
     else pollScan(now);
   }
+  busUs += micros() - bus0;
 
   now = millis();
   gpsLoop(now);
-  const auto t = M5.Touch.getDetail();
-  app::touch(A, M5.Touch.getCount() > 0 && t.isPressed(), t.x, t.y, now);
+
+  bool touched = false;
+  TouchEvt e;
+  while (xQueueReceive(touchQ, &e, 0) == pdTRUE) {
+    app::touch(A, e.down, e.x, e.y, now);
+    if (!e.down || A.tMoved) touched = true;   // a finger merely landing changes nothing on screen
+    if (!e.down) break;   // a tap can change the screen: draw it before taking the next one
+  }
   app::tick(A, now);
 
-  if (now - lastDraw >= 50) {
+  if (touched || now - lastDraw >= framePeriodMs()) {
     lastDraw = now;
+    const uint32_t t0 = micros();
+    uint32_t t1;
     if (useCanvas) {
       app::draw(A, canvas, now);
-      canvas.pushSprite(0, 0);
+      t1 = micros();
+      pushCanvas();
     } else {
       M5.Display.startWrite();
       app::draw(A, M5.Display, now);
       M5.Display.endWrite();
+      t1 = micros();
     }
+    A.perf.drawMs = (uint16_t)((t1 - t0 + 500) / 1000);
+    A.perf.pushMs = (uint16_t)((micros() - t1 + 500) / 1000);
+    frames++;
+  }
+
+  if (now - statSince >= 1000) {   // figures for the Nodes screen
+    const uint32_t span = now - statSince;
+    A.perf.fps = (uint16_t)((frames * 1000 + span / 2) / span);
+    A.perf.busPct = (uint16_t)(busUs / (span * 10));
+    statSince = now;
+    busUs = frames = 0;
   }
 
   int freq = 0;

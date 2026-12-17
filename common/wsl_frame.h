@@ -3,6 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "wsl_proto.h"
 
@@ -26,8 +27,12 @@ static inline bool wsl_parse_frame(const uint8_t* p, int len, WslFrameInfo& out)
 
   if (ftype == 0) {                         // management
     if (len < 24) return false;
-    if (subtype == 13 && len >= 28 && p[24] == 127 && p[25] == 0x18 && p[26] == 0xFE && p[27] == 0x34)
-      return false;                         // Espressif vendor action frame = ESP-NOW
+    // Our own relay/remote traffic: an ESP-NOW frame (Espressif vendor action
+    // frame, payload after a 15-byte wrapper) that starts with our marker.
+    // Other people's ESP-NOW devices are transmitters like any other.
+    if (subtype == 13 && len >= 39 + 4 + 4 && p[24] == 127 && p[25] == 0x18 && p[26] == 0xFE && p[27] == 0x34 &&
+        memcmp(p + 39, WSL_NOW_MAGIC, 4) == 0)
+      return false;
     if (subtype == 8 || subtype == 5) {     // beacon / probe response
       out.kind = WSL_KIND_AP;
       const int end = len - 4;              // stop before the FCS

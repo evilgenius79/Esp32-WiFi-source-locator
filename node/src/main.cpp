@@ -13,7 +13,9 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <esp_log.h>
 #include <esp_now.h>
+#include <esp_random.h>
 #include <esp_wifi.h>
 
 #include "wsl_frame.h"
@@ -50,7 +52,8 @@
 struct Device {
   bool used;
   uint8_t mac[6];
-  int8_t rssi;
+  bool rssiOnCh;      // level was measured on the device's own channel
+  int16_t rssiQ;      // smoothed level in 1/16 dB
   int8_t bestRssi;
   uint8_t channel;
   uint8_t kind;
@@ -85,15 +88,31 @@ static int8_t trkMax = -128;
 static uint32_t trkLastMs = 0;
 static bool trkEver = false;
 static uint8_t trkSeq = 0;
+static uint8_t trkGen = 0;          // bumped whenever the accumulators are restarted
 
 // Reports relayed from remote nodes (guarded by mux).
 #define RQ_SIZE 16
 static WslRemoteEntry rq[RQ_SIZE];
 static uint8_t rqHead = 0, rqCount = 0;
 
-// Prepared I2C response.
+// Prepared I2C response. What a reply hands over is only taken off the books
+// when the Tab5 actually fetches it, so a poll that has to be repeated loses
+// nothing. (Touched only by the I2C callbacks.)
 static uint8_t resp[sizeof(WslDevResp)];
 static size_t respLen = 0;
+static bool sentTrack = false;
+static uint16_t sentCount = 0;
+static int32_t sentSum = 0;
+static uint8_t sentGen = 0, sentRemote = 0;
+static volatile uint32_t lastCmdMs = 0;   // last valid command from the Tab5
+static bool i2cUp = false;
+
+// Milliseconds from t to now, or 0 if t is the newer of the two (another task
+// stamped it after `now` was read).
+static inline uint32_t since(uint32_t now, uint32_t t) {
+  const int32_t d = (int32_t)(now - t);
+  return d < 0 ? 0 : (uint32_t)d;
+}
 
 static uint32_t lastBeaconMs = 0;   // relay: last beacon sent; remote: last beacon heard
 static bool beaconHeard = false;
@@ -122,6 +141,8 @@ static Device* findOrAdd(const uint8_t* mac, uint32_t now) {
 static void onSniff(void* buf, wifi_promiscuous_pkt_type_t) {
   const wifi_promiscuous_pkt_t* pkt = (const wifi_promiscuous_pkt_t*)buf;
   const int8_t rssi = pkt->rx_ctrl.rssi;
+  uint8_t rxCh = pkt->rx_ctrl.channel;      // where the radio was tuned for this very frame
+  if (rxCh < 1 || rxCh > 14) rxCh = curChannel;
   WslFrameInfo f;
   if (!wsl_parse_frame(pkt->payload, pkt->rx_ctrl.sig_len, f)) return;
   const uint8_t* ta = f.ta;
@@ -131,14 +152,16 @@ static void onSniff(void* buf, wifi_promiscuous_pkt_type_t) {
   const uint32_t now = millis();
   portENTER_CRITICAL(&mux);
   if (mode == WSL_MODE_TRACK && memcmp(ta, target, 6) == 0) {
-    trkCount++;
-    trkSum += rssi;
+    if (trkCount < 0xFFFF) {
+      trkCount++;
+      trkSum += rssi;
+    }
     if (rssi > trkMax) trkMax = rssi;
     trkLastMs = now;
     trkEver = true;
   }
   Device* d = findOrAdd(ta, now);
-  d->rssi = d->count ? (int8_t)((d->rssi * 3 + rssi) / 4) : rssi;
+  const bool first = d->count == 0;
   if (d->count < 0xFFFF) d->count++;
   d->lastMs = now;
   if (kind != WSL_KIND_UNKNOWN) d->kind = kind;
@@ -147,9 +170,18 @@ static void onSniff(void* buf, wifi_promiscuous_pkt_type_t) {
     d->bestRssi = 127;
   } else if (rssi >= d->bestRssi) {         // otherwise: the channel we hear it loudest on
     d->bestRssi = rssi;
-    d->channel = curChannel;
-  } else if (d->channel != curChannel && d->bestRssi > -127) {
+    d->channel = rxCh;
+  } else if (d->channel != rxCh && d->bestRssi > -127) {
     d->bestRssi--;                          // let a device that changed channel win eventually
+  }
+  // Level: a frame overheard from a neighbouring channel reads several dB low,
+  // so once the device has been heard on its own channel only those count.
+  const bool onCh = rxCh == d->channel;
+  if (first || (onCh && !d->rssiOnCh)) {
+    d->rssiQ = (int16_t)(rssi * 16);
+    d->rssiOnCh = onCh;
+  } else if (onCh) {
+    d->rssiQ = (int16_t)(d->rssiQ + (rssi * 16 - d->rssiQ) / 4);
   }
   if (ssidLen) {
     d->ssidLen = ssidLen;
@@ -167,6 +199,7 @@ static void setChannel(uint8_t ch) {
 static void resetTrack() {
   portENTER_CRITICAL(&mux);
   trkCount = 0; trkSum = 0; trkMax = -128; trkEver = false;
+  trkGen++;
   portEXIT_CRITICAL(&mux);
 }
 
@@ -258,8 +291,12 @@ static void onI2cReceive(int n) {
     if (len < (int)sizeof(in)) in[len++] = b;
   }
   (void)n;
+  respLen = 0;          // whatever was waiting belongs to an older command
+  sentTrack = false;
+  sentRemote = 0;
   if (len < 2 || wsl_crc8(in, len - 1) != in[len - 1]) return;
   const uint32_t now = millis();
+  lastCmdMs = now;
 
   switch (in[0]) {
     case WSL_CMD_SET_MODE:
@@ -286,7 +323,7 @@ static void onI2cReceive(int n) {
       r->channel = curChannel;
       r->flags = flags;
       uint8_t cnt = 0;
-      for (auto& d : devices) cnt += d.used && now - d.lastMs < DEV_STALE_MS;
+      for (auto& d : devices) cnt += d.used && since(now, d.lastMs) < DEV_STALE_MS;
       r->dev_count = cnt;
       r->remote_pending = rqCount;
       r->uptime_s = (uint16_t)(now / 1000);
@@ -302,10 +339,13 @@ static void onI2cReceive(int n) {
       r->count = trkCount;
       r->sum = trkSum;
       r->max = trkMax;
-      const uint32_t age = now - trkLastMs;
+      const uint32_t age = since(now, trkLastMs);
       r->age_ms = !trkEver ? WSL_AGE_NEVER : age > 0xFFFE ? 0xFFFE : (uint16_t)age;
-      trkCount = 0; trkSum = 0; trkMax = -128;
+      sentCount = trkCount;   // cleared when this reply is fetched
+      sentSum = trkSum;
+      sentGen = trkGen;
       portEXIT_CRITICAL(&mux);
+      sentTrack = true;
       wsl_seal(*r);
       break;
     }
@@ -313,22 +353,25 @@ static void onI2cReceive(int n) {
     case WSL_CMD_GET_DEVICES: {
       auto* r = newResp<WslDevResp>(in[0]);
       r->page = in[1];
-      r->pages = MAX_DEVICES / WSL_DEV_PER_PAGE;
+      // Pages cover the devices heard recently, packed, so a quiet table is
+      // read in one or two pages rather than all six.
+      const int skip = in[1] * WSL_DEV_PER_PAGE;
+      int fresh = 0;
       portENTER_CRITICAL(&mux);
-      for (int i = 0; i < WSL_DEV_PER_PAGE; i++) {
-        const int slot = in[1] * WSL_DEV_PER_PAGE + i;
-        if (slot >= MAX_DEVICES) break;
-        const Device& d = devices[slot];
-        if (!d.used || now - d.lastMs >= DEV_STALE_MS) continue;
+      for (const Device& d : devices) {
+        const uint32_t age = since(now, d.lastMs);
+        if (!d.used || age >= DEV_STALE_MS) continue;
+        if (fresh++ < skip || r->n >= WSL_DEV_PER_PAGE) continue;
         WslDevEntry& e = r->e[r->n++];
         memcpy(e.mac, d.mac, 6);
-        e.rssi = d.rssi;
+        e.rssi = (int8_t)((d.rssiQ + 8) >> 4);
         e.channel = d.channel;
         e.kind = d.kind | (d.ssidLen ? WSL_KIND_HAS_SSID : 0);
-        e.age_s = (uint8_t)((now - d.lastMs) / 1000);
+        e.age_s = (uint8_t)(age / 1000);
         e.count = d.count;
       }
       portEXIT_CRITICAL(&mux);
+      r->pages = fresh ? (uint8_t)((fresh + WSL_DEV_PER_PAGE - 1) / WSL_DEV_PER_PAGE) : 1;
       wsl_seal(*r);
       break;
     }
@@ -353,12 +396,12 @@ static void onI2cReceive(int n) {
     case WSL_CMD_GET_REMOTE: {
       auto* r = newResp<WslRemoteResp>(in[0]);
       portENTER_CRITICAL(&mux);
-      while (rqCount && r->n < WSL_REMOTE_PER_RESP) {
-        r->e[r->n++] = rq[rqHead];
-        rqHead = (rqHead + 1) % RQ_SIZE;
-        rqCount--;
+      while (r->n < rqCount && r->n < WSL_REMOTE_PER_RESP) {
+        r->e[r->n] = rq[(rqHead + r->n) % RQ_SIZE];
+        r->n++;
       }
       portEXIT_CRITICAL(&mux);
+      sentRemote = r->n;      // taken off the queue when this reply is fetched
       wsl_seal(*r);
       break;
     }
@@ -368,9 +411,34 @@ static void onI2cReceive(int n) {
 static void onI2cRequest() {
   // A reply is served once: if the master reads before the next command has
   // been processed it gets a byte that fails its check, never stale data.
-  if (respLen) Wire.write(resp, respLen);
-  else Wire.write((uint8_t)0);
+  if (!respLen) {
+    Wire.write((uint8_t)0);
+    return;
+  }
+  Wire.write(resp, respLen);
   respLen = 0;
+  if (sentTrack || sentRemote) {
+    portENTER_CRITICAL(&mux);
+    if (sentTrack && sentGen == trkGen && trkCount >= sentCount) {
+      trkCount -= sentCount;
+      trkSum -= sentSum;
+      trkMax = -128;
+    }
+    if (sentRemote) {
+      const uint8_t k = sentRemote < rqCount ? sentRemote : rqCount;
+      rqHead = (rqHead + k) % RQ_SIZE;
+      rqCount -= k;
+    }
+    portEXIT_CRITICAL(&mux);
+    sentTrack = false;
+    sentRemote = 0;
+  }
+}
+
+// Joining the bus is refused when it is not idle at that instant, which
+// happens whenever the Tab5 is talking to another node: just try again.
+static void i2cJoin() {
+  i2cUp = Wire.begin((uint8_t)(WSL_I2C_BASE + nodeId), NODE_SDA_PIN, NODE_SCL_PIN, 0);
 }
 #endif
 
@@ -379,7 +447,8 @@ static void onI2cRequest() {
 static void printInfo() {
   Serial.printf("WiFi Source Locator node  role=%s id=%u", NODE_REMOTE ? "remote" : "wired", nodeId);
 #if !NODE_REMOTE
-  Serial.printf(" i2c=0x%02X sda=GPIO%d scl=GPIO%d", WSL_I2C_BASE + nodeId, (int)NODE_SDA_PIN, (int)NODE_SCL_PIN);
+  Serial.printf(" i2c=0x%02X sda=GPIO%d scl=GPIO%d%s", WSL_I2C_BASE + nodeId, (int)NODE_SDA_PIN, (int)NODE_SCL_PIN,
+                i2cUp ? "" : " (NOT JOINED: bus busy or a line held low)");
 #endif
   uint8_t cnt = 0;
   for (auto& d : devices) cnt += d.used;
@@ -395,10 +464,11 @@ static void pollSerial() {
     if (c == '\n' || c == '\r') {
       line[n] = 0;
       if (strncmp(line, "id ", 3) == 0) {
-        const int v = atoi(line + 3);
-        if (v >= 0 && v < WSL_MAX_WIRED) {
+        char* end = nullptr;
+        const long v = strtol(line + 3, &end, 10);
+        if (end != line + 3 && *end == 0 && v >= 0 && v < WSL_MAX_WIRED) {
           prefs.putUChar("id", (uint8_t)v);
-          Serial.printf("node id set to %d, restarting\n", v);
+          Serial.printf("node id set to %ld, restarting\n", v);
           delay(100);
           ESP.restart();
         } else {
@@ -418,7 +488,13 @@ static void pollSerial() {
 
 void setup() {
   Serial.begin(115200);
+  esp_log_level_set("*", ESP_LOG_NONE);   // library chatter goes to a slow serial port and stalls whoever prints it
   prefs.begin("wsl", false);
+  // An id set from the console sticks until firmware built for another id is flashed.
+  if (prefs.getUChar("bid", 0xFF) != NODE_ID) {
+    if (prefs.isKey("id")) prefs.remove("id");
+    prefs.putUChar("bid", NODE_ID);
+  }
   nodeId = prefs.getUChar("id", NODE_ID) % WSL_MAX_WIRED;
 
 #if !NODE_REMOTE
@@ -446,7 +522,10 @@ void setup() {
   wifi_promiscuous_filter_t filt = {WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA |
                                     WIFI_PROMIS_FILTER_MASK_CTRL};
   esp_wifi_set_promiscuous_filter(&filt);
-  wifi_promiscuous_filter_t ctrl = {WIFI_PROMIS_CTRL_FILTER_MASK_ALL};
+  // Only the control frames that name their sender. ACK and CTS do not, and
+  // they are the most common frames on the air.
+  wifi_promiscuous_filter_t ctrl = {WIFI_PROMIS_CTRL_FILTER_MASK_BAR | WIFI_PROMIS_CTRL_FILTER_MASK_BA |
+                                    WIFI_PROMIS_CTRL_FILTER_MASK_PSPOLL | WIFI_PROMIS_CTRL_FILTER_MASK_RTS};
   esp_wifi_set_promiscuous_ctrl_filter(&ctrl);
   esp_wifi_set_promiscuous_rx_cb(onSniff);
   esp_wifi_set_promiscuous(true);
@@ -458,7 +537,10 @@ void setup() {
   Wire.setBufferSize(sizeof(WslDevResp) + 8);
   Wire.onReceive(onI2cReceive);
   Wire.onRequest(onI2cRequest);
-  Wire.begin((uint8_t)(WSL_I2C_BASE + nodeId), NODE_SDA_PIN, NODE_SCL_PIN, 0);
+  for (int tries = 0; tries < 200 && !i2cUp; tries++) {
+    i2cJoin();
+    if (!i2cUp) delay(5 + (esp_random() & 31));
+  }
 #endif
   printInfo();
 }
@@ -471,7 +553,7 @@ void loop() {
 #if NODE_REMOTE
   static uint32_t lastReportMs = 0;
   static uint8_t seq = 0;
-  const bool linked = beaconHeard && now - lastBeaconMs < 5000;
+  const bool linked = beaconHeard && since(now, lastBeaconMs) < 5000;
   if (!linked) {
     // No relay in earshot: walk the band until we hear its beacon.
     if (now - lastHopMs >= 350) {
@@ -496,11 +578,19 @@ void loop() {
     esp_now_send(BROADCAST, (const uint8_t*)&r, sizeof(r));
   }
 #else
+  static uint32_t lastJoinMs = 0;
+  if (!i2cUp && now - lastJoinMs >= 250) {   // still not on the bus: keep trying
+    lastJoinMs = now;
+    i2cJoin();
+  }
   if (mode == WSL_MODE_SCAN && now - lastHopMs >= hopMs) {
     lastHopMs = now;
     setChannel(curChannel % MAX_CHANNEL + 1);
   }
-  if ((flags & WSL_FLAG_RELAY) && mode == WSL_MODE_TRACK && now - lastBeaconMs >= 250) {
+  // Relay beacons for remote nodes: only while the Tab5 asks for them and is
+  // still there to ask. Otherwise a wired node never transmits.
+  if ((flags & WSL_FLAG_RELAY) && mode == WSL_MODE_TRACK && since(now, lastCmdMs) < 3000 &&
+      now - lastBeaconMs >= 250) {
     lastBeaconMs = now;
     WslNowBeacon b;
     memcpy(b.magic, WSL_NOW_MAGIC, 4);

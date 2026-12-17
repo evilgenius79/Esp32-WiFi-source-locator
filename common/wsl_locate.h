@@ -29,6 +29,7 @@ struct RssiFilter {
   bool primed = false;
   uint32_t lastFrameMs = 0;
   uint32_t lastUpdateMs = 0;
+  uint32_t firstUpdateMs = 0;   // when the node started reporting (0 = not yet)
   float rate = 0;  // frames per second, smoothed
 
   void reset() { *this = RssiFilter(); }
@@ -36,6 +37,7 @@ struct RssiFilter {
   void update(uint32_t count, int32_t sum, uint32_t nowMs, float tauMs = 600.0f) {
     const float dt = primed || lastUpdateMs ? (float)(nowMs - lastUpdateMs) : 100.0f;
     lastUpdateMs = nowMs;
+    if (!firstUpdateMs) firstUpdateMs = nowMs | 1;
     if (dt > 0) {
       const float inst = count * 1000.0f / dt;
       rate += (inst - rate) * fminf(1.0f, dt / 1000.0f);
@@ -46,7 +48,9 @@ struct RssiFilter {
       value = mean;
       primed = true;
     } else {
-      const float a = 1.0f - expf(-dt / tauMs);
+      // Weighted by the time since the previous frame, not the previous poll,
+      // so a transmitter heard once a second settles as fast as a busy one.
+      const float a = 1.0f - expf(-(float)(nowMs - lastFrameMs) / tauMs);
       value += (mean - value) * a;
     }
     lastFrameMs = nowMs;
@@ -55,6 +59,12 @@ struct RssiFilter {
   // "live" = we have heard the target recently enough to trust the value.
   bool live(uint32_t nowMs, uint32_t timeoutMs = 3000) const {
     return primed && nowMs - lastFrameMs < timeoutMs;
+  }
+
+  // The node has been reporting for a while and is still reporting, whether
+  // or not it hears the target.
+  bool listening(uint32_t nowMs, uint32_t forMs = 2000) const {
+    return firstUpdateMs && nowMs - lastUpdateMs < 1000 && nowMs - firstUpdateMs >= forMs;
   }
 };
 

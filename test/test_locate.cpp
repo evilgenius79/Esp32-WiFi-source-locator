@@ -99,6 +99,19 @@ static void testFilter() {
   CHECK(!f.live(t), "times out when the target goes quiet");
   f.update(1, -80, t);
   CHECK(fabsf(f.value + 80) < 0.01f, "re-primes after silence instead of averaging stale data");
+
+  // A target heard only once a second (polled every 100 ms in between) must
+  // follow a change within a few frames, not a few dozen.
+  wsl::RssiFilter g;
+  t = 5000;
+  g.update(1, -70, t);
+  for (int k = 0; k < 3; k++) {
+    for (int i = 0; i < 9; i++) { t += 100; g.update(0, 0, t); }
+    t += 100;
+    g.update(1, -50, t);
+  }
+  CHECK(fabsf(g.value + 50) < 1.0f, "slow transmitter settles in three frames, %.1f", g.value);
+  CHECK(g.listening(t) && !wsl::RssiFilter().listening(t), "listening() needs reports");
 }
 
 static void testMap() {
@@ -229,9 +242,16 @@ static void testFrames() {
   f = frame(0xC4, 0x00, sta, nullptr, nullptr);
   CHECK(!wsl_parse_frame(f.data(), f.size(), fi), "CTS has no transmitter");
 
-  // Our own ESP-NOW frames must not show up as devices.
+  // Our own ESP-NOW frames must not show up as devices; other people's
+  // ESP-NOW gadgets are transmitters like any other.
+  f = frame(0xD0, 0x00, bc, sta, bc,
+            {127, 0x18, 0xFE, 0x34, 1, 2, 3, 4, 0xDD, 12, 0x18, 0xFE, 0x34, 4, 1, 'W', 'S', 'L', '1', 1, 2, 6});
+  CHECK(!wsl_parse_frame(f.data(), f.size(), fi), "our own ESP-NOW ignored");
+  f = frame(0xD0, 0x00, bc, sta, bc,
+            {127, 0x18, 0xFE, 0x34, 1, 2, 3, 4, 0xDD, 12, 0x18, 0xFE, 0x34, 4, 1, 'h', 'e', 'l', 'l', 'o', 0, 0});
+  CHECK(wsl_parse_frame(f.data(), f.size(), fi) && !memcmp(fi.ta, sta, 6), "foreign ESP-NOW is a transmitter");
   f = frame(0xD0, 0x00, bc, sta, bc, {127, 0x18, 0xFE, 0x34, 1, 2, 3, 4});
-  CHECK(!wsl_parse_frame(f.data(), f.size(), fi), "ESP-NOW ignored");
+  CHECK(wsl_parse_frame(f.data(), f.size(), fi), "short vendor action frame is not ours");
   // Group "transmitter" address is bogus.
   f = frame(0x08, 0x01, ap, bc, ap, {1});
   CHECK(!wsl_parse_frame(f.data(), f.size(), fi), "multicast TA rejected");

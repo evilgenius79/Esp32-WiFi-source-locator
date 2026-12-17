@@ -31,7 +31,7 @@ enum {
   A_TAB = 0,
   A_FILTER = 10,
   A_CLEAR = 20, A_HUNT, A_MAP, A_STOP, A_CAL, A_MUTE, A_CH_DN, A_CH_UP,
-  A_N_DN, A_N_UP, A_AREA, A_UNDO, A_CLRPTS, A_EVEN, A_RESETCAL, A_GPS,
+  A_N_DN, A_N_UP, A_AREA, A_UNDO, A_CLRPTS, A_EVEN, A_RESETCAL, A_GPS, A_REMOTES,
   A_ANG_DN = 100,
   A_ANG_UP = 120,
   A_ROW = 1000,
@@ -125,13 +125,20 @@ static Dev* findDev(App& a, const uint8_t* mac) {
   return nullptr;
 }
 
-static void evenAngles(App& a) {
-  int n = 0;
-  for (int i = 0; i < WSL_MAX_WIRED; i++) n += a.nodes[i].present;
-  int k = 0;
+// Antenna i of an N-antenna ring points i/N of the way round. N follows the
+// highest node number seen and only grows by itself, so a node that drops out
+// for a moment does not shift every other antenna.
+static void evenAngles(App& a, bool recount) {
+  int top = 0;
   for (int i = 0; i < WSL_MAX_WIRED; i++)
-    if (a.nodes[i].present) a.nodes[i].angle = k++ * 360.0f / n;
+    if (a.nodes[i].present) top = i + 1;
+  if (recount || top > a.ringN) a.ringN = (uint8_t)top;
+  if (!a.ringN) return;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) a.nodes[i].angle = i < a.ringN ? i * 360.0f / a.ringN : 0;
 }
+
+// Scan-list time: stands still while tracking, when nobody refreshes the list.
+static uint32_t scanClock(const App& a, uint32_t now) { return now - a.scanHoldMs; }
 
 void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now) {
   if (node < 0 || node >= WSL_MAX_NODES) return;
@@ -144,12 +151,18 @@ void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now) {
   n.present = present;
   n.filt.reset();
   if (node < WSL_MAX_WIRED) {
-    if (!a.anglesCustom) evenAngles(a);
+    if (present && !a.anglesCustom) evenAngles(a, false);
   } else if (present && n.mx == 0 && n.my == 0) {
     const int k = node - WSL_MAX_WIRED;   // park new remote nodes near the corners
     n.mx = a.vx0 + a.vspan * (0.12f + 0.76f * (k & 1) + 0.1f * (k >> 2));
     n.my = a.vy0 + a.vspan * (0.12f + 0.76f * ((k >> 1) & 1));
   }
+}
+
+void busStuck(App& a, uint32_t now) {
+  for (int i = 0; i < WSL_MAX_WIRED; i++)
+    if (a.nodes[i].present) nodePresence(a, i, false, 0, now);
+  toast(a, now, "Node bus is stuck: check the SDA and SCL wiring");
 }
 
 void mergeDevice(App& a, int node, const WslDevEntry& e, uint32_t now) {
@@ -170,8 +183,8 @@ void mergeDevice(App& a, int node, const WslDevEntry& e, uint32_t now) {
   if (e.channel && (kind == WSL_KIND_AP || !d->channel || e.rssi >= d->best - 3)) d->channel = e.channel;
   if (e.kind & WSL_KIND_HAS_SSID) d->ssidMask |= 1 << node;
   d->rssi[node] = e.rssi;
-  const uint32_t age = e.age_s * 1000u;
-  d->seenMs[node] = now > age ? now - age : 1;
+  const uint32_t age = e.age_s * 1000u, sn = scanClock(a, now);
+  d->seenMs[node] = sn > age ? sn - age : 1;
   if (e.rssi > d->best) d->best = e.rssi;
 }
 
@@ -379,7 +392,7 @@ void desiredMode(const App& a, bool relay, WslModeArgs& out) {
   out.mode = tracking(a) ? WSL_MODE_TRACK : WSL_MODE_SCAN;
   out.channel = a.targetCh;
   memcpy(out.mac, a.target, 6);
-  out.flags = relay ? WSL_FLAG_RELAY : 0;
+  out.flags = relay && a.remotes ? WSL_FLAG_RELAY : 0;
   out.hop_10ms = 25;
 }
 
@@ -390,7 +403,8 @@ int beepIntervalMs(const App& a, int* freqOut) {
   return 900 - (int)(800 * l);
 }
 
-static void sortDevices(App& a, uint32_t now) {
+static void sortDevices(App& a, uint32_t wallNow) {
+  const uint32_t now = scanClock(a, wallNow);
   // Forget devices nobody has heard for a while (but never the ones in use).
   for (size_t i = 0; i < a.devs.size();) {
     Dev& d = a.devs[i];
@@ -401,6 +415,8 @@ static void sortDevices(App& a, uint32_t now) {
       if (d.seenMs[n] > d.lastMs) d.lastMs = d.seenMs[n];
       if (now - d.seenMs[n] < 20000 && d.rssi[n] > d.best) d.best = d.rssi[n];
     }
+    if (d.best == -128) d.sortRssi = -128;
+    else if (d.sortRssi == -128 || abs(d.best - d.sortRssi) >= 3) d.sortRssi = d.best;
     const bool keep = (a.hasSel && !memcmp(a.selMac, d.mac, 6)) || (a.hasTarget && !memcmp(a.target, d.mac, 6));
     if (!keep && now - d.lastMs > 90000) {
       d = a.devs.back();
@@ -418,7 +434,7 @@ static void sortDevices(App& a, uint32_t now) {
   }
   std::sort(a.order.begin(), a.order.end(), [&](uint16_t x, uint16_t y) {
     const Dev &dx = a.devs[x], &dy = a.devs[y];
-    if (dx.best != dy.best) return dx.best > dy.best;
+    if (dx.sortRssi != dy.sortRssi) return dx.sortRssi > dy.sortRssi;
     return memcmp(dx.mac, dy.mac, 6) < 0;
   });
 }
@@ -446,12 +462,14 @@ static void finishCal(App& a, uint32_t now) {
 
 void tick(App& a, uint32_t now) {
   if (now - a.lastTickMs < 100) return;
+  if (a.lastTickMs && tracking(a)) a.scanHoldMs += now - a.lastTickMs;
   a.lastTickMs = now;
 
   for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++)
     if (a.nodes[i].present && now - a.nodes[i].lastOkMs > 4000) nodePresence(a, i, false, 0, now);
 
-  if (!a.tDown && now - a.lastSortMs >= 1500) {
+  // Not under a finger, nor just after one: rows must not move as they are tapped.
+  if (!a.tDown && (!a.lastTouchMs || now - a.lastTouchMs >= 2000) && now - a.lastSortMs >= 1500) {
     a.lastSortMs = now;
     sortDevices(a, now);
   }
@@ -460,21 +478,39 @@ void tick(App& a, uint32_t now) {
   if (!a.hasTarget) return;
 
   // Handheld head: strongest calibrated antenna + bearing.
-  float ang[WSL_MAX_WIRED], rssi[WSL_MAX_WIRED];
-  bool valid[WSL_MAX_WIRED];
+  float ang[WSL_MAX_WIRED], rssi[WSL_MAX_WIRED], brssi[WSL_MAX_WIRED];
+  bool valid[WSL_MAX_WIRED], bvalid[WSL_MAX_WIRED];
   a.headLive = false;
   a.headRssi = -127;
+  float weakest = 1e9f;
+  int live = 0;
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     const Node& n = a.nodes[i];
-    valid[i] = n.present && n.filt.live(now);
+    valid[i] = bvalid[i] = n.present && n.filt.live(now);
     ang[i] = n.angle;
-    rssi[i] = n.filt.value + n.cal;
-    if (valid[i] && rssi[i] > a.headRssi) {
+    rssi[i] = brssi[i] = n.filt.value + n.cal;
+    if (!valid[i]) continue;
+    live++;
+    if (rssi[i] < weakest) weakest = rssi[i];
+    if (rssi[i] > a.headRssi) {
       a.headRssi = rssi[i];
       a.headLive = true;
     }
   }
-  a.bearing = wsl::estimateBearing(ang, rssi, valid, WSL_MAX_WIRED);
+  // An antenna that is listening and hears nothing still tells us something:
+  // the target is weaker there than wherever it is heard. Without this a faint
+  // target heard by a single antenna would give no direction at all.
+  if (live) {
+    const float floorDb = fminf(weakest - 3.0f, a.headRssi - 12.0f);
+    for (int i = 0; i < WSL_MAX_WIRED; i++) {
+      const Node& n = a.nodes[i];
+      if (valid[i] || !n.present || !n.filt.listening(now)) continue;
+      bvalid[i] = true;
+      brssi[i] = floorDb;
+    }
+  }
+  a.bearing = wsl::estimateBearing(ang, brssi, bvalid, WSL_MAX_WIRED);
+  if (live < 2) a.bearing.confidence = fminf(a.bearing.confidence, 0.5f);   // one antenna's word only
   if (a.bearing.valid) {
     const float r = wsl::deg2rad(a.bearing.deg);
     a.bvx += (a.bearing.confidence * sinf(r) - a.bvx) * 0.25f;
@@ -508,7 +544,10 @@ void tick(App& a, uint32_t now) {
     toast(a, now, "Position source changed - readings cleared");
   }
   if (a.survey.empty()) a.surveyGps = gm;
-  if (gm && tracking(a) && a.gps.fix && a.posValid && a.headLive) recordGpsReading(a);
+  // A position that is itself several metres out would only smear the map.
+  // (Receivers that do not report HDOP show 99 and are taken on trust.)
+  const bool sharp = a.gps.hdop <= 3.0f || a.gps.hdop >= 50.0f;
+  if (gm && tracking(a) && a.gps.fix && a.posValid && a.headLive && sharp) recordGpsReading(a);
 
   const uint32_t every = a.survey.size() > 24 ? 1000 : 500;
   if (a.screen == SCR_MAP && now - a.lastMapMs >= every) {
@@ -576,6 +615,7 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
     else txt(g, "Listening...", SCREEN_W / 2, 360, F40, C_DIM, textdatum_t::middle_center);
   }
 
+  a.rowMacs.clear();
   g.setClipRect(0, LIST_Y, SCREEN_W, listBottom - LIST_Y);
   for (int i = 0; i < rows; i++) {
     const int y = LIST_Y + i * ROW_H - a.scrollY;
@@ -608,7 +648,11 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
     } else {
       txt(g, "--", SCREEN_W - 16, my, F24, C_DIM, textdatum_t::middle_right);
     }
-    hit(a, 0, std::max(y, LIST_Y), SCREEN_W, std::min(y + ROW_H, listBottom) - std::max(y, LIST_Y), A_ROW + i);
+    std::array<uint8_t, 6> rm;
+    memcpy(rm.data(), d.mac, 6);
+    a.rowMacs.push_back(rm);
+    hit(a, 0, std::max(y, LIST_Y), SCREEN_W, std::min(y + ROW_H, listBottom) - std::max(y, LIST_Y),
+        A_ROW + (int)a.rowMacs.size() - 1);
   }
   g.clearClipRect();
 
@@ -1048,6 +1092,10 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
   txt(g, "Antenna direction: 0 = top edge of the Tab5, clockwise seen from above.", 24, 596, F18, C_DIM);
   button(a, g, 24, 632, 300, 64, "Even spacing", A_EVEN);
   button(a, g, 340, 632, 300, 64, "Reset calibration", A_RESETCAL);
+  button(a, g, 656, 632, 300, 64, a.remotes ? "Remote nodes: on" : "Remote nodes: off", A_REMOTES, a.remotes);
+  if (a.perf.fps)
+    txtf(g, SCREEN_W - 24, 596, F18, C_DIM, textdatum_t::top_right, "draw %u + %u ms   %u fps   bus %u%%",
+         a.perf.drawMs, a.perf.pushMs, a.perf.fps, a.perf.busPct);
 }
 
 void draw(App& a, LovyanGFX& g, uint32_t now) {
@@ -1075,13 +1123,15 @@ void draw(App& a, LovyanGFX& g, uint32_t now) {
 
 static void act(App& a, int id, uint32_t now) {
   if (id >= A_ROW) {
+    // By address, not by position: the list may have been re-sorted since
+    // the rows were drawn.
     const int i = id - A_ROW;
-    if (i < (int)a.order.size()) {
-      const Dev& d = a.devs[a.order[i]];
-      if (a.hasSel && !memcmp(a.selMac, d.mac, 6)) a.hasSel = false;
+    if (i < (int)a.rowMacs.size() && findDev(a, a.rowMacs[i].data())) {
+      const uint8_t* mac = a.rowMacs[i].data();
+      if (a.hasSel && !memcmp(a.selMac, mac, 6)) a.hasSel = false;
       else {
         a.hasSel = true;
-        memcpy(a.selMac, d.mac, 6);
+        memcpy(a.selMac, mac, 6);
       }
     }
     return;
@@ -1186,8 +1236,14 @@ static void act(App& a, int id, uint32_t now) {
       break;
     case A_EVEN:
       a.anglesCustom = false;
-      evenAngles(a);
+      evenAngles(a, true);
       a.prefsDirty = true;
+      break;
+    case A_REMOTES:
+      a.remotes = !a.remotes;
+      a.prefsDirty = true;
+      toast(a, now, a.remotes ? "Remote nodes on: the lowest wired node sends beacons while tracking"
+                              : "Remote nodes off: the wired nodes only listen");
       break;
     case A_RESETCAL:
       for (auto& n : a.nodes) n.cal = 0;
@@ -1197,9 +1253,13 @@ static void act(App& a, int id, uint32_t now) {
   }
 }
 
+// How far a finger may wander and still count as a tap (about 3 mm on the Tab5).
+static constexpr int TAP_SLOP = 32;
+
 static bool inMap(int x, int y) { return x >= MAP_X && x < MAP_X + MAP_S && y >= MAP_Y && y < MAP_Y + MAP_S; }
 
 void touch(App& a, bool pressed, int x, int y, uint32_t now) {
+  a.lastTouchMs = now | 1;
   if (pressed && !a.tDown) {   // finger down
     a.tDown = true;
     a.tMoved = false;
@@ -1222,7 +1282,7 @@ void touch(App& a, bool pressed, int x, int y, uint32_t now) {
   } else if (pressed) {        // finger moving
     a.tx = x;
     a.ty = y;
-    if (abs(x - a.tx0) + abs(y - a.ty0) > 18) a.tMoved = true;
+    if (abs(x - a.tx0) + abs(y - a.ty0) > TAP_SLOP) a.tMoved = true;
     if (a.tDragNode >= 0 && a.tMoved) {
       Node& n = a.nodes[a.tDragNode];
       mapWorld(a, x, y, n.mx, n.my);
