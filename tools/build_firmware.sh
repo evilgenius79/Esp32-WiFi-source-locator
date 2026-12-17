@@ -3,10 +3,17 @@
 #
 #   node0-xiao-c3-one-edge.bin ... node5-...   one file per sensor node id
 #   tab5.bin                                    the M5Stack Tab5
+#   tab5-update.bin                             the Tab5 again, as an update (see below)
 #
-# Every file is a complete image. Flash it at address 0x0, for example with
+# Every file but the last is a complete image. Flash it at address 0x0, for
+# example with
 #   esptool --chip esp32c3 write-flash 0x0 firmware/node0-xiao-c3-one-edge.bin
 # or with a browser-based flasher.
+#
+# A complete image also erases the Tab5's saved settings (antenna directions,
+# calibration, GPS pin). tab5-update.bin is the program alone: flashed at
+# address 0x10000 onto a Tab5 that already runs this firmware, it leaves them
+# as they are.
 #
 #   tools/build_firmware.sh                              six XIAO C3 nodes, one-edge wiring (D10/D8)
 #   BOARD=s3 WIRING=standard NODES=4 tools/build_firmware.sh
@@ -50,3 +57,5 @@ TAB5=tab5
 [ "$FLIP" = "1" ] && TAB5=tab5-flipped
 (cd tab5 && PLATFORMIO_BUILD_FLAGS="-DSCREEN_FLIP=$FLIP" pio run >/dev/null 2>&1) || { echo "Tab5 build failed"; exit 1; }
 merge esp32p4 0x2000 tab5/.pio/build/tab5 "firmware/$TAB5.bin"
+cp tab5/.pio/build/tab5/firmware.bin "firmware/$TAB5-update.bin"
+echo "firmware/$TAB5-update.bin   (address 0x10000, keeps the saved settings)"

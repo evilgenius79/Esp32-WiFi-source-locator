@@ -322,6 +322,40 @@ static void testNmea() {
   CHECK(!r.fix.valid, "RMC void clears the fix");
 }
 
+// What a quad-band receiver sends for each of its ten fixes a second: long
+// high-precision fields, NMEA 4.11 extras, its own sentences, and a great many
+// satellite lists in between.
+static void testNmeaDense() {
+  wsl::NmeaParser p;
+  std::string burst;
+  uint32_t sentences = 0;
+  for (int fix = 0; fix < 10; fix++) {
+    char t[16];
+    snprintf(t, sizeof(t), "0703%02d.%d00", 27 + fix / 10, fix % 10);
+    burst += nmea(std::string("GNRMC,") + t + ",A,3149.30078833,N,11706.92292333,E,1.944,271.25,171226,,,R,V");
+    burst += nmea(std::string("GNGGA,") + t + ",3149.30078833,N,11706.92292333,E,4,36,0.51,89.532,M,-0.335,M,1.0,0000");
+    burst += nmea(std::string("PQTMEPE,2,1.000,1.000,1.000,1.414,1.732"));
+    sentences += 3;
+    for (const char* talker : {"GP", "GL", "GA", "GB", "GQ", "GI"}) {
+      burst += nmea(std::string("GNGSA,A,3,02,05,07,13,15,18,21,24,29,30,,,0.90,0.51,0.74,1"));
+      for (int part = 1; part <= 4; part++) {
+        burst += nmea(std::string(talker) + "GSV,4," + std::to_string(part) +
+                      ",14,02,45,311,44,05,62,041,47,07,17,177,39,13,71,150,48,1");
+        sentences++;
+      }
+      sentences++;
+    }
+  }
+  CHECK(burst.size() > 20000, "the burst is the size a real receiver sends in a second");
+  CHECK(feedAll(p, burst) == wsl::NmeaParser::POSITION, "a dense multi-band burst gives a position");
+  CHECK(p.good == sentences && p.bad == 0, "every sentence in it is read");
+  CHECK(p.fix.valid && p.fix.quality == 4 && p.fix.sats == 36, "fix quality and satellites");
+  CHECK(fabs(p.fix.lat - (31.0 + 49.30078833 / 60.0)) < 1e-9 && fabs(p.fix.lon - (117.0 + 6.92292333 / 60.0)) < 1e-9,
+        "eight-decimal minutes keep their precision");
+  CHECK(p.fix.courseValid && fabsf(p.fix.course - 271.25f) < 0.01f && fabsf(p.fix.speed - 1.0f) < 0.01f, "course and speed");
+  CHECK(p.fix.timeValid && p.fix.hour == 7 && p.fix.second == 27 && p.fix.dateValid && p.fix.year == 2026, "time and date");
+}
+
 static void testNmeaTime() {
   wsl::NmeaParser p;
   CHECK(!p.fix.timeValid && !p.fix.dateValid, "no time before the first sentence");
@@ -420,6 +454,7 @@ static void testGeo() {
 int main() {
   testFrames();
   testNmea();
+  testNmeaDense();
   testNmeaTime();
   testLog();
   testGeo();

@@ -344,8 +344,12 @@ static void pollScan(uint32_t now) {
 #define GPS_BAUD 0
 #endif
 
-// The Tab5's free M5-Bus GPIOs (taken from M5Unified's pin table).
-static const uint8_t GPS_PINS[] = {38, 7, 16, 17, 6, 37, 3, 4, 2, 48, 47, 35, 51, 45, 52, 18, 19, 5};
+// The Tab5's free M5-Bus GPIOs (taken from M5Unified's pin table), G7 first:
+// it is the header's serial-in pin. Two are left out on purpose. G35 selects
+// the boot mode, so a receiver holding it low at power-up would stop the Tab5
+// from starting; G37 is the chip's own serial output, which would push against
+// the receiver's.
+static const uint8_t GPS_PINS[] = {7, 38, 16, 17, 6, 3, 4, 2, 48, 47, 51, 45, 52, 18, 19, 5};
 static const uint32_t GPS_BAUDS[] = {115200, 38400, 9600, 460800, 230400, 57600, 921600};
 static constexpr int GPS_NPINS = sizeof(GPS_PINS), GPS_NBAUDS = sizeof(GPS_BAUDS) / sizeof(GPS_BAUDS[0]);
 
@@ -370,9 +374,13 @@ static int gpsPin = -1;
 static uint8_t gpsActive[GPS_NPINS];   // pins with traffic, to be probed
 static int gpsActiveN = 0, gpsPinIdx = 0, gpsBaudIdx = 0;
 
+// A multi-band receiver at ten fixes a second can fill a 460800 baud line: 46 kB
+// every second. This holds what arrives while a slow screen is being drawn.
+static constexpr size_t GPS_RX_BUF = 32768;
+
 static void gpsOpen(int pin, uint32_t baud, uint32_t now) {
   Serial1.end();
-  Serial1.setRxBufferSize(4096);
+  Serial1.setRxBufferSize(GPS_RX_BUF);
   Serial1.begin(baud, SERIAL_8N1, pin, -1);
   nmea.reset();
   gpsPin = pin;
@@ -382,13 +390,22 @@ static void gpsOpen(int pin, uint32_t baud, uint32_t now) {
 
 // Returns the parser's verdicts for everything received since the last call.
 static int gpsPump(uint32_t now) {
+  static uint8_t chunk[512];
   int best = wsl::NmeaParser::NONE;
-  for (int budget = 4096; budget > 0 && Serial1.available(); budget--) {
-    const int r = nmea.feed((char)Serial1.read());
-    if (r == wsl::NmeaParser::NONE) continue;
+  // Everything that is waiting, but no more than one buffer's worth, so a line
+  // that never pauses cannot hold the loop up.
+  for (size_t budget = GPS_RX_BUF; budget > 0;) {
+    const size_t n = Serial1.read(chunk, std::min(budget, sizeof(chunk)));
+    if (!n) break;
+    budget -= n;
+    for (size_t i = 0; i < n; i++) {
+      const int r = nmea.feed((char)chunk[i]);
+      if (r > best) best = r;
+    }
+  }
+  if (best != wsl::NmeaParser::NONE) {
     gpsLastGood = now;
-    if (r > best) best = r;
-    if (gpsState == GPS_RUN) app::gpsUpdate(A, nmea.fix, now);
+    if (gpsState == GPS_RUN) app::gpsUpdate(A, nmea.fix, now);   // the newest fix is the one that counts
   }
   return best;
 }

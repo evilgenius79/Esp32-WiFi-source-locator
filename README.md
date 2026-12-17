@@ -4099,29 +4099,39 @@ Point the end with the short stripes outwards; the connector end is the back.
 ## GPS receiver (optional)
 
 Any receiver that sends standard NMEA text works: u-blox (ZED-F9P, NEO-M8 or
-M9), Quectel LC29H, Unicore UM980 and so on. It needs two connections:
+M9), Quectel LC29H or LG290P, Unicore UM980 and so on. It needs two
+connections, and a third if it has no power supply of its own:
 
-| Receiver | Tab5 |
+| Receiver | Tab5 M5-Bus header |
 | --- | --- |
-| TX (serial out, 3.3 V) | one of the M5-Bus pins listed below |
+| TX (serial out, 3.3 V) | **G7**, or another of the pins listed below |
 | GND | GND |
+| 5V in, if it needs power | 5V |
 
 Nothing is ever sent to the receiver, so its RX pin can stay unconnected.
+
+Fast receivers need no setting up: the serial buffer is sized for one that
+fills a 460800 baud line with ten fixes a second, which is how a Quectel LG290P
+arrives. Waveshare's LG290P board labels its NMEA output `TXD3`.
 
 You do not have to say which pin or baud rate you used. The Tab5 watches these
 pins for serial traffic, tries the common baud rates from 9600 to 921600, and
 remembers what worked:
 
-`G38, G7, G16, G17, G6, G37, G3, G4, G2, G48, G47, G35, G51, G45, G52, G18, G19, G5`
+`G7, G38, G16, G17, G6, G3, G4, G2, G48, G47, G51, G45, G52, G18, G19, G5`
+
+Do not use G35 or G37, which are not searched. G35 decides how the Tab5 starts,
+so a receiver holding it low at power-up would stop it booting, and G37 is one
+of the Tab5's own outputs.
 
 The Nodes tab shows how the search is going: *searching...*, *not found* (no
-traffic on those pins), *G38: no NMEA* (traffic, but not NMEA text), or
-*on G38 @ 115200* followed by the fix. To use another pin, or to skip the
+traffic on those pins), *G7: no NMEA* (traffic, but not NMEA text), or
+*on G7 @ 115200* followed by the fix. To use another pin, or to skip the
 search, set it when you build:
 
 ```sh
 cd tab5
-PLATFORMIO_BUILD_FLAGS="-DGPS_RX_PIN=38 -DGPS_BAUD=115200" pio run -t upload
+PLATFORMIO_BUILD_FLAGS="-DGPS_RX_PIN=7 -DGPS_BAUD=115200" pio run -t upload
 ```
 
 The receiver must output **GGA** sentences, which carry position and fix
@@ -4209,6 +4219,8 @@ tab5/sim/build.sh
 # Ready-to-flash firmware files in firmware/, one per node id plus the Tab5.
 # Each is a complete image to write at address 0x0 with esptool or a browser flasher.
 # FLIP=1 builds the Tab5 with its screen turned 180 degrees.
+# tab5-update.bin goes at 0x10000 instead: it updates a Tab5 that already runs
+# this firmware and keeps its saved settings, which a complete image erases.
 tools/build_firmware.sh
 
 # Print files, pictures and the 3D viewer, after changing hardware/holder.scad
