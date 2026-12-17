@@ -5,6 +5,7 @@
 // all on one pistol-grip handle.
 //
 // Printed parts:  hub x1, clamp x6, cradle x1, latch x4, handle x1
+// Optional:       stand x1 (a foot the handle drops into, to put the unit down)
 // Open this file in OpenSCAD, set `part`, press F6, then export as STL.
 // Or run hardware/build.sh to export everything.
 //
@@ -13,7 +14,7 @@
 // change the pictures, not the printed parts.
 
 /* [What to make] */
-part = "assembly"; // [assembly, exploded, top, hub, clamp, cradle, latch, handle]
+part = "assembly"; // [assembly, exploded, top, docked, hub, clamp, cradle, latch, handle, stand]
 
 /* [Antenna boards] */
 ant_len     = 105;  // back edge (connector end) to front tip (estimate, pictures only)
@@ -42,6 +43,12 @@ r_back     = 62;   // distance from the centre to each antenna's back edge
 deck_t     = 3.6;  // hub floor thickness
 handle_d   = 34;
 handle_len = 112;
+
+/* [Stand] */
+stand_r     = 95;    // radius of the foot ring (wider = harder to knock over; 95 needs a 190 mm bed)
+stand_depth = 70;    // how much of the handle goes into the socket
+stand_fit   = 1.4;   // play between handle and socket, on the diameter
+stand_slots = true;  // slots front and back, so a lanyard through the handle can stay on
 
 /* [Hidden] */
 $fn = 72;
@@ -252,7 +259,51 @@ module handle() {
       translate([0, 0, -flange_t - 8]) rotate([0, 0, 30]) hexnut(8 + nut_h);   // nut pocket in the underside of the flange
     }
     for (z = [-40, -58, -76, -94]) translate([0, 0, z]) rotate_extrude() translate([handle_d / 2 + 1.2, 0]) circle(r = 2.4, $fn = 24);
-    translate([0, 0, -handle_len + 12]) rotate([90, 0, 0]) cylinder(d = 6, h = 60, center = true, $fn = 32);   // lanyard hole
+    translate([0, 0, -handle_len + lanyard_z]) rotate([90, 0, 0]) cylinder(d = 6, h = 60, center = true, $fn = 32);   // lanyard hole
+  }
+}
+
+// ---------------------------------------------------------------- stand
+
+lanyard_z = 12;   // height of the handle's lanyard hole above its bottom end
+
+// A foot for the table: the handle slides down into the socket and the unit
+// stands upright, antennas level. Drawn standing on z = 0; the handle's bottom
+// end rests on the socket floor. +Y is the front, as everywhere else.
+module stand() {
+  base_t = 4;                          // foot and socket floor thickness
+  wall   = 4;
+  id     = handle_d + stand_fit;
+  od     = id + 2 * wall;
+  ring_w = 10;
+  sp_w   = 14;
+  n_sp   = 6;
+  slot_w = 9;
+  top    = base_t + stand_depth;
+  difference() {
+    union() {
+      difference() {   // foot ring
+        cylinder(r = stand_r, h = base_t, $fn = 144);
+        translate([0, 0, -1]) cylinder(r = stand_r - ring_w, h = base_t + 2, $fn = 144);
+      }
+      // spokes and the ribs that brace the socket, kept clear of the two slots
+      for (k = [0 : n_sp - 1]) rotate([0, 0, (k + 0.5) * 360 / n_sp]) {
+        translate([-sp_w / 2, 0, 0]) cube([sp_w, stand_r - ring_w / 2, base_t]);
+        hull() {
+          translate([-1.6, od / 2 - 1, 0]) cube([3.2, 1, base_t + stand_depth * 0.6]);
+          translate([-1.6, od / 2 + 28, 0]) cube([3.2, 1, base_t]);
+        }
+      }
+      cylinder(d1 = od + 14, d2 = od, h = base_t + 7);   // socket foot, flared
+      cylinder(d = od, h = top);
+    }
+    translate([0, 0, base_t]) cylinder(d = id, h = stand_depth + 1);                      // socket
+    translate([0, 0, top - 2.5]) cylinder(d1 = id, d2 = id + 5, h = 2.5 + eps);           // lead-in
+    translate([0, 0, -1]) cylinder(d = 12, h = base_t + 2);                               // lets air and grit out
+    if (stand_slots) for (a = [0, 180]) rotate([0, 0, a]) hull() {
+      translate([0, 0, base_t + lanyard_z - 1]) rotate([-90, 0, 0]) cylinder(d = slot_w, h = od, $fn = 32);
+      translate([-slot_w / 2, 0, top]) cube([slot_w, od, 1]);
+    }
   }
 }
 
@@ -365,8 +416,10 @@ module labels() {   // for the top-view picture
 if (part == "assembly") assembly();
 else if (part == "exploded") assembly(60);
 else if (part == "top") { assembly(); labels(); }
+else if (part == "docked") { assembly(); translate([0, 0, -handle_len - 4]) color(c_print2) render(convexity = 6) stand(); }
 else if (part == "hub") hub();
 else if (part == "clamp") translate([0, 0, ant_t / 2 + rib_h + plate_t]) rotate([0, 90, 0]) translate([0, -r_back, 0]) clamp_plate();   // outer face down, ridge up
 else if (part == "cradle") cradle();
 else if (part == "latch") latch();
 else if (part == "handle") translate([0, 0, 0]) rotate([180, 0, 0]) handle();   // flange on the bed
+else if (part == "stand") stand();

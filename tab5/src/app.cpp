@@ -31,7 +31,7 @@ enum {
   A_TAB = 0,
   A_FILTER = 10,
   A_CLEAR = 20, A_HUNT, A_MAP, A_STOP, A_CAL, A_MUTE, A_CH_DN, A_CH_UP,
-  A_N_DN, A_N_UP, A_AREA, A_UNDO, A_CLRPTS, A_EVEN, A_RESETCAL, A_GPS, A_REMOTES,
+  A_N_DN, A_N_UP, A_AREA, A_UNDO, A_CLRPTS, A_EVEN, A_RESETCAL, A_GPS, A_REMOTES, A_FLIP,
   A_ANG_DN = 100,
   A_ANG_UP = 120,
   A_ROW = 1000,
@@ -238,6 +238,14 @@ void gpsStatus(App& a, bool present, const char* port) {
 }
 
 void gpsUpdate(App& a, const wsl::GpsFix& f, uint32_t now) {
+  a.gps.timeValid = f.timeValid;
+  a.gps.dateValid = f.dateValid;
+  a.gps.year = f.year;
+  a.gps.month = f.month;
+  a.gps.day = f.day;
+  a.gps.hour = f.hour;
+  a.gps.minute = f.minute;
+  a.gps.second = f.second;
   a.gps.quality = f.quality;
   a.gps.sats = f.sats;
   a.gps.hdop = f.hdop;
@@ -556,6 +564,81 @@ void tick(App& a, uint32_t now) {
   }
 }
 
+// ---------------------------------------------------------------- SD card log
+
+void sdStatus(App& a, const SdCard& s, uint32_t now) {
+  const SdCard was = a.sd;
+  a.sd = s;
+  char msg[80];
+  if (s.state == SD_LOGGING && (was.state != SD_LOGGING || was.fileNo != s.fileNo)) {
+    snprintf(msg, sizeof(msg), "Logging to SD card: hunt%04u.csv", s.fileNo);
+    toast(a, now, msg);
+  } else if (s.state == SD_FULL && was.state != SD_FULL) {
+    toast(a, now, "SD card is full or locked: nothing is being logged");
+  } else if (was.state == SD_LOGGING && s.state < SD_READY) {
+    toast(a, now, "SD card gone: logging stopped");
+  }
+}
+
+void logContext(const App& a, char* out, size_t n) {
+  char mac[18];
+  macStr(a.target, mac);
+  int o = snprintf(out, n, "# target=%s name=\"%s\" kind=%s channel=%u path_n=%.1f antennas(deg/cal_db):", mac,
+                   a.targetName, kindLabel(a.targetKind), a.targetCh, a.nExp);
+  for (int i = 0; i < WSL_MAX_WIRED && o > 0 && (size_t)o < n; i++) {
+    const Node& nd = a.nodes[i];
+    if (nd.present) o += snprintf(out + o, n - o, " a%d=%d/%+.1f", i, (int)lroundf(nd.angle), nd.cal);
+  }
+  if (o > 0 && (size_t)o < n - 1) snprintf(out + o, n - o, "\n");
+  else if (n >= 2) out[n - 2] = '\n', out[n - 1] = 0;
+}
+
+void logRow(const App& a, uint32_t now, wsl::LogRow& r) {
+  r = wsl::LogRow();
+  r.ms = now;
+  r.timeValid = a.gps.present && a.gps.timeValid;
+  r.dateValid = r.timeValid && a.gps.dateValid;
+  r.year = a.gps.year;
+  r.month = a.gps.month;
+  r.day = a.gps.day;
+  r.hour = a.gps.hour;
+  r.minute = a.gps.minute;
+  r.second = a.gps.second;
+  r.fix = a.gps.present && a.gps.fix;
+  r.lat = a.gps.lat;
+  r.lon = a.gps.lon;
+  r.quality = a.gps.quality;
+  r.sats = a.gps.sats;
+  r.hdop = a.gps.hdop;
+  r.courseValid = a.headingValid;
+  r.course = a.heading;
+
+  r.live = a.headLive;
+  r.rssi = a.headRssi;
+  const float conf = sqrtf(a.bvx * a.bvx + a.bvy * a.bvy);
+  r.bearingValid = conf > 0.02f;
+  r.bearing = wsl::wrap360(wsl::rad2deg(atan2f(a.bvx, a.bvy)));
+  r.conf = conf;
+  r.rawValid = a.bearing.valid;
+  r.rawBearing = a.bearing.deg;
+  r.rawConf = a.bearing.confidence;
+  for (int i = 0; i < WSL_MAX_WIRED && i < wsl::LOG_ANTENNAS; i++) {
+    const Node& nd = a.nodes[i];
+    r.antValid[i] = nd.present && nd.filt.live(now);
+    r.ant[i] = nd.filt.value + nd.cal;
+  }
+
+  r.posValid = a.surveyGps && a.posValid && a.gps.fix;
+  r.posX = a.posX;
+  r.posY = a.posY;
+  r.estValid = a.mapRes.valid;
+  r.estX = a.mapRes.x;
+  r.estY = a.mapRes.y;
+  r.estGeo = a.surveyGps && a.originSet;
+  if (r.estValid && r.estGeo) wsl::localToGeo(a.mapRes.x, a.mapRes.y, a.lat0, a.lon0, r.estLat, r.estLon);
+  r.readings = (int)a.survey.size();
+}
+
 // ---------------------------------------------------------------- drawing
 
 static const char* const TAB_NAMES[4] = {"Scan", "Hunt", "Map", "Nodes"};
@@ -576,6 +659,12 @@ static void drawTopBar(App& a, LovyanGFX& g, uint32_t now) {
   if (tracking(a)) snprintf(buf, sizeof(buf), "Tracking on ch %u", a.targetCh);
   else snprintf(buf, sizeof(buf), "Scanning ch 1-13");
   txt(g, buf, SCREEN_W - 16, 20, F18, tracking(a) ? C_GOOD : C_DIM, textdatum_t::middle_right);
+  if (a.batt.known) {
+    const int x = SCREEN_W - 16 - g.textWidth(buf) - 28;
+    const uint32_t c = a.batt.charging ? C_GOOD : a.batt.percent <= 15 ? C_BAD : a.batt.percent <= 30 ? C_WARN : C_TEXT;
+    txtf(g, x, 20, F18, c, textdatum_t::middle_right, a.batt.charging ? "Battery %u%%, charging" : "Battery %u%%",
+         a.batt.percent);
+  }
   if (remote) snprintf(buf, sizeof(buf), "%d wired + %d remote nodes", wired, remote);
   else snprintf(buf, sizeof(buf), "%d node%s", wired, wired == 1 ? "" : "s");
   txt(g, buf, SCREEN_W - 16, 44, F18, wired ? C_TEXT : C_BAD, textdatum_t::middle_right);
@@ -1039,14 +1128,50 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
 
 static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
   // GPS receiver status (useful when wiring one up).
-  if (!a.gps.present)
-    txtf(g, 24, 566, F18, C_DIM, textdatum_t::top_left, "GPS   %s", a.gps.port[0] ? a.gps.port : "not found");
-  else if (!a.gps.fix)
-    txtf(g, 24, 566, F18, C_WARN, textdatum_t::top_left, "GPS   on %s   no fix yet, %u satellites", a.gps.port,
-         a.gps.sats);
-  else
-    txtf(g, 24, 566, F18, C_TEXT, textdatum_t::top_left, "GPS   on %s   %s, %u satellites, HDOP %.1f   %.7f, %.7f",
-         a.gps.port, wsl::gpsQualityName(a.gps.quality), a.gps.sats, a.gps.hdop, a.gps.lat, a.gps.lon);
+  char gps[128];
+  uint32_t gc = C_DIM;
+  if (!a.gps.present) {
+    snprintf(gps, sizeof(gps), "GPS   %s", a.gps.port[0] ? a.gps.port : "not found");
+  } else if (!a.gps.fix) {
+    snprintf(gps, sizeof(gps), "GPS   on %s   no fix yet, %u satellites", a.gps.port, a.gps.sats);
+    gc = C_WARN;
+  } else {
+    snprintf(gps, sizeof(gps), "GPS   on %s   %s, %u satellites, HDOP %.1f   %.7f, %.7f", a.gps.port,
+             wsl::gpsQualityName(a.gps.quality), a.gps.sats, a.gps.hdop, a.gps.lat, a.gps.lon);
+    gc = C_TEXT;
+  }
+  txt(g, gps, 24, 566, F18, gc);
+  const int gpsRight = 24 + g.textWidth(gps);
+
+  // SD card, on the same line if there is room beside the GPS text.
+  char sd[96];
+  uint32_t sc = C_DIM;
+  switch (a.sd.state) {
+    case SD_NONE: snprintf(sd, sizeof(sd), "SD card   none"); break;
+    case SD_UNREADABLE:
+      snprintf(sd, sizeof(sd), "SD card   not readable: format it as FAT32");
+      sc = C_WARN;
+      break;
+    case SD_FULL:
+      snprintf(sd, sizeof(sd), "SD card   full or locked: nothing is logged");
+      sc = C_WARN;
+      break;
+    case SD_READY:
+      snprintf(sd, sizeof(sd), "SD card   ready: each hunt is logged");
+      sc = C_TEXT;
+      break;
+    case SD_LOGGING:
+      if (a.sd.dropped)
+        snprintf(sd, sizeof(sd), "SD card   hunt%04u.csv   %u rows, %u lost", a.sd.fileNo, (unsigned)a.sd.rows,
+                 (unsigned)a.sd.dropped);
+      else
+        snprintf(sd, sizeof(sd), "SD card   hunt%04u.csv   %u rows", a.sd.fileNo, (unsigned)a.sd.rows);
+      sc = a.sd.dropped ? C_WARN : C_GOOD;
+      break;
+  }
+  g.setFont(F18);
+  const bool beside = SCREEN_W - 24 - g.textWidth(sd) >= gpsRight + 24;
+  txt(g, sd, SCREEN_W - 24, beside ? 566 : 536, F18, sc, textdatum_t::top_right);
 
   int count = 0;
   for (auto& n : a.nodes) count += n.present;
@@ -1089,10 +1214,12 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
     }
     row++;
   }
-  txt(g, "Antenna direction: 0 = top edge of the Tab5, clockwise seen from above.", 24, 596, F18, C_DIM);
+  txt(g, "Antenna direction: 0 = straight ahead (top of this screen), clockwise from above.", 24, 596, F18,
+      C_DIM);
   button(a, g, 24, 632, 300, 64, "Even spacing", A_EVEN);
   button(a, g, 340, 632, 300, 64, "Reset calibration", A_RESETCAL);
   button(a, g, 656, 632, 300, 64, a.remotes ? "Remote nodes: on" : "Remote nodes: off", A_REMOTES, a.remotes);
+  button(a, g, 972, 632, 284, 64, "Flip screen", A_FLIP);
   if (a.perf.fps)
     txtf(g, SCREEN_W - 24, 596, F18, C_DIM, textdatum_t::top_right, "draw %u + %u ms   %u fps   bus %u%%",
          a.perf.drawMs, a.perf.pushMs, a.perf.fps, a.perf.busPct);
@@ -1244,6 +1371,10 @@ static void act(App& a, int id, uint32_t now) {
       a.prefsDirty = true;
       toast(a, now, a.remotes ? "Remote nodes on: the lowest wired node sends beacons while tracking"
                               : "Remote nodes off: the wired nodes only listen");
+      break;
+    case A_FLIP:   // the hardware layer turns the screen when it sees this change
+      a.flip = !a.flip;
+      a.prefsDirty = true;
       break;
     case A_RESETCAL:
       for (auto& n : a.nodes) n.cal = 0;

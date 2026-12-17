@@ -1,13 +1,22 @@
 // WiFi Source Locator - M5Stack Tab5 firmware.
 //
 // Polls the XIAO sensor nodes over I2C on Port A (Grove: SDA=G53, SCL=G54),
-// reads an optional GPS receiver, feeds both to the app and draws the UI. All
-// the interesting logic lives in app.cpp and ../common.
+// reads an optional GPS receiver, feeds both to the app, draws the UI and
+// logs each hunt to the microSD card if there is one. All the interesting
+// logic lives in app.cpp and ../common.
 #include <M5Unified.h>
 #include <Preferences.h>
 #include <Wire.h>
+#include <dirent.h>
 #include <driver/gpio.h>
+#include <driver/sdmmc_host.h>
 #include <esp_log.h>
+#include <esp_vfs_fat.h>
+#include <sd_pwr_ctrl_by_on_chip_ldo.h>
+#include <sdmmc_cmd.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "app.h"
 
@@ -27,8 +36,14 @@ static Preferences prefs;
 //    into rotated, which turns the push into a plain block copy;
 //  - the touch panel is read by its own task and taps are queued for the loop.
 
-static int landRot = 0, nativeRot = 0;   // screen rotation in use / the one that needs no rotating
-static bool fastPush = false;
+// Build with -DSCREEN_FLIP=1 to start with the screen turned 180 degrees (for a
+// Tab5 mounted the other way up). "Flip screen" on the Nodes tab changes it later.
+#ifndef SCREEN_FLIP
+#define SCREEN_FLIP 0
+#endif
+
+static int baseRot = 0, landRot = 0, nativeRot = 0;   // landscape as built / in use now / the one that needs no rotating
+static bool fastPush = false, flipApplied = false;
 static SemaphoreHandle_t gfxLock;        // held while the screen rotation is switched for a push
 
 struct TouchEvt {
@@ -37,11 +52,26 @@ struct TouchEvt {
 };
 static QueueHandle_t touchQ;
 
+// Battery state, read here too: the gauge sits on the same internal I2C bus as
+// the touch panel, and this way the two never interleave.
+static volatile int16_t battPct = -1;   // -1: no battery, or not read yet
+static volatile bool battCharging = false;
+
+static void readBattery() {
+  const int mv = M5.Power.getBatteryVoltage();   // the two-cell pack, in mV
+  battPct = mv > 5000 ? (int16_t)M5.Power.getBatteryLevel() : -1;
+  battCharging = M5.Power.isCharging() == m5::Power_Class::is_charging;
+}
+
 static void touchTask(void*) {
   bool wasDown = false;
   int lx = -1, ly = -1;
-  uint32_t lastContact = 0;
+  uint32_t lastContact = 0, lastBatt = 0;
   for (;;) {
+    if (!lastBatt || millis() - lastBatt >= 5000) {
+      lastBatt = millis() | 1;
+      readBattery();
+    }
     xSemaphoreTake(gfxLock, portMAX_DELAY);   // positions are in screen coordinates
     M5.update();
     const auto t = M5.Touch.getDetail();
@@ -68,21 +98,40 @@ static void touchTask(void*) {
   }
 }
 
+// How the panel itself is turned for a screen rotation (same arithmetic as the
+// panel driver).
+static int internalRot(int rot) {
+  const int off = M5.Display.getPanel()->config().offset_rotation;
+  return ((rot + off) & 3) | ((rot & 4) ^ (off & 4));
+}
+
+// Turns the picture and the touch coordinates the right way up, or the other.
+static void setFlip(bool flip) {
+  if (gfxLock) xSemaphoreTake(gfxLock, portMAX_DELAY);
+  landRot = flip ? (baseRot + 2) & 3 : baseRot;
+  M5.Display.setRotation(landRot);
+  if (fastPush) canvas.setRotation(internalRot(landRot));
+  if (gfxLock) xSemaphoreGive(gfxLock);
+  flipApplied = flip;
+}
+
 static void setupScreen() {
   for (int rot : {3, 1, 0, 2}) {   // landscape, 1280 x 720
     M5.Display.setRotation(rot);
-    landRot = rot;
+    baseRot = rot;
     if (M5.Display.width() > M5.Display.height()) break;
   }
+  landRot = A.flip ? (baseRot + 2) & 3 : baseRot;
+  flipApplied = A.flip;
+  M5.Display.setRotation(landRot);
   canvas.setPsram(true);
   canvas.setColorDepth(M5.Display.getColorDepth());   // same pixel format: nothing to convert
 
-  // How the panel itself is turned for this rotation, and the rotation at which
-  // it is not turned at all (same arithmetic as the panel driver).
+  // The rotation at which the panel is not turned at all, and whether ours is one.
   const int off = M5.Display.getPanel()->config().offset_rotation;
-  const int internal = ((landRot + off) & 3) | ((landRot & 4) ^ (off & 4));
+  const int internal = internalRot(landRot);
   nativeRot = ((4 - (off & 3)) & 3) | (off & 4);
-  if (internal != 0) {
+  if (internal != 0 && internalRot((landRot + 2) & 3) != 0) {
     M5.Display.setRotation(nativeRot);
     const int nw = M5.Display.width(), nh = M5.Display.height();
     M5.Display.setRotation(landRot);
@@ -99,7 +148,7 @@ static void setupScreen() {
 
   gfxLock = xSemaphoreCreateMutex();
   touchQ = xQueueCreate(64, sizeof(TouchEvt));
-  xTaskCreatePinnedToCore(touchTask, "touch", 6144, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(touchTask, "touch", 8192, nullptr, 2, nullptr, 0);
 }
 
 static void pushCanvas() {
@@ -447,13 +496,281 @@ static void gpsLoop(uint32_t now) {
   }
 }
 
+// ---------------------------------------------------------------- SD card log
+//
+// Each hunt is written to /wsl/huntNNNN.csv on the microSD card (FAT32): what
+// is being hunted, then four rows a second (see wsl_log.h). The card is driven
+// by its own task, so a slow write never holds up the screen or the node bus,
+// and everything carries on as before when there is no card.
+//
+// The slot is wired to the ESP32-P4's SDMMC slot 0 and its I/O pins are
+// powered from the chip's own regulator, output 4 - the same set-up as in
+// M5Stack's board support code for the Tab5.
+
+static constexpr const char* SD_MOUNT = "/sd";
+static constexpr int SD_LDO_CHANNEL = 4;
+
+enum LogOp : uint8_t { LOG_OPEN, LOG_LINE, LOG_CLOSE };
+struct LogMsg {
+  uint8_t op;
+  uint16_t gen;   // the mount it was written for; the SD task throws away anything older
+  char text[251];
+};
+static QueueHandle_t logQ;
+
+// Written by the SD task, read by the loop.
+static volatile uint8_t sdState = app::SD_NONE;
+static volatile uint16_t sdGen = 0;      // counts mounts: a file belongs to one of them
+static volatile uint16_t sdFileNo = 0;
+static volatile uint32_t sdRows = 0;
+static volatile uint32_t sdDropped = 0;  // written by the loop: rows the queue had no room for
+
+static sdmmc_card_t* sdMount(sd_pwr_ctrl_handle_t pwr, bool* unreadable) {
+  sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+  host.slot = SDMMC_HOST_SLOT_0;
+  host.max_freq_khz = SDMMC_FREQ_DEFAULT;   // 20 MHz is plenty for a few hundred bytes a second
+  host.pwr_ctrl_handle = pwr;
+
+  sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+  slot.width = 4;
+  slot.clk = (gpio_num_t)M5.getPin(m5::pin_name_t::sd_mmc_clk);
+  slot.cmd = (gpio_num_t)M5.getPin(m5::pin_name_t::sd_mmc_cmd);
+  slot.d0 = (gpio_num_t)M5.getPin(m5::pin_name_t::sd_mmc_d0);
+  slot.d1 = (gpio_num_t)M5.getPin(m5::pin_name_t::sd_mmc_d1);
+  slot.d2 = (gpio_num_t)M5.getPin(m5::pin_name_t::sd_mmc_d2);
+  slot.d3 = (gpio_num_t)M5.getPin(m5::pin_name_t::sd_mmc_d3);
+  slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+
+  esp_vfs_fat_sdmmc_mount_config_t mount = {};
+  mount.format_if_mount_failed = false;   // never wipe somebody's card
+  mount.max_files = 2;
+
+  sdmmc_card_t* card = nullptr;
+  const esp_err_t err = esp_vfs_fat_sdmmc_mount(SD_MOUNT, &host, &slot, &mount, &card);
+  *unreadable = err == ESP_FAIL;   // the card answered, but holds no file system we can use
+  return err == ESP_OK ? card : nullptr;
+}
+
+// "huntNNNN.csv" -> NNNN, any other name -> 0.
+static int sdFileNoOf(const char* name) {
+  if (strlen(name) != 12 || strncasecmp(name, "hunt", 4) != 0 || strcasecmp(name + 8, ".csv") != 0) return 0;
+  int n = 0;
+  for (int i = 4; i < 8; i++) {
+    if (name[i] < '0' || name[i] > '9') return 0;
+    n = n * 10 + (name[i] - '0');
+  }
+  return n;
+}
+
+// The highest huntNNNN.csv already on the card.
+static int sdLastFileNo(const char* dir) {
+  int last = 0;
+  DIR* d = opendir(dir);
+  if (!d) return 0;
+  while (const dirent* e = readdir(d)) {
+    const int n = sdFileNoOf(e->d_name);
+    if (n > last) last = n;
+  }
+  closedir(d);
+  return last;
+}
+
+static void sdTask(void*) {
+  static LogMsg m;
+  static char path[40];
+  char dir[16];
+  snprintf(dir, sizeof(dir), "%s/wsl", SD_MOUNT);
+
+  sd_pwr_ctrl_handle_t pwr = nullptr;
+  sd_pwr_ctrl_ldo_config_t ldo = {};
+  ldo.ldo_chan_id = SD_LDO_CHANNEL;
+  if (sd_pwr_ctrl_new_on_chip_ldo(&ldo, &pwr) != ESP_OK) pwr = nullptr;
+
+  sdmmc_card_t* card = nullptr;
+  FILE* f = nullptr;
+  int fileNo = 0;
+  bool dirty = false;      // rows written since the last sync
+  bool refusing = false;   // the card is in, but will not take data (full, locked or faulty)
+  uint32_t lastSync = 0, lastCheck = 0;
+
+  for (;;) {
+    if (!card) {
+      bool unreadable = false;
+      card = sdMount(pwr, &unreadable);
+      if (card && mkdir(dir, 0775) != 0) {   // "already there" is fine, anything else is not
+        struct stat st;
+        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+          esp_vfs_fat_sdcard_unmount(SD_MOUNT, card);
+          card = nullptr;
+          unreadable = true;
+        }
+      }
+      if (!card) {
+        sdState = unreadable ? app::SD_UNREADABLE : app::SD_NONE;
+        while (xQueueReceive(logQ, &m, 0) == pdTRUE) {}   // nowhere to put these
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        continue;
+      }
+      fileNo = sdLastFileNo(dir);
+      refusing = false;
+      sdGen = sdGen + 1;   // before the state: whoever sees "ready" also sees the new number
+      sdState = app::SD_READY;
+      lastCheck = millis();
+    }
+
+    bool ok = true;
+    if (xQueueReceive(logQ, &m, pdMS_TO_TICKS(500)) == pdTRUE && m.gen == sdGen && !refusing) {
+      switch (m.op) {
+        case LOG_OPEN:
+          if (f) fclose(f);
+          fileNo = fileNo >= 9999 ? 1 : fileNo + 1;
+          snprintf(path, sizeof(path), "%s/hunt%04d.csv", dir, fileNo);
+          f = fopen(path, "w");
+          if (f) setvbuf(f, nullptr, _IOFBF, 2048);
+          // Straight through to the card, so one that is full or locked shows
+          // itself now and not two seconds into the hunt.
+          ok = f && fputs(wsl::logHeader(), f) >= 0 && fflush(f) == 0 && fsync(fileno(f)) == 0;
+          if (ok) {
+            sdFileNo = (uint16_t)fileNo;
+            sdRows = 0;
+            sdState = app::SD_LOGGING;
+            dirty = false;
+            lastSync = millis();
+          } else if (f) {   // leave no empty file behind
+            fclose(f);
+            f = nullptr;
+            remove(path);
+          }
+          break;
+        case LOG_LINE:
+          if (!f) break;
+          ok = fputs(m.text, f) >= 0;
+          if (ok && m.text[0] != '#') sdRows = sdRows + 1;
+          dirty = true;
+          break;
+        case LOG_CLOSE:
+          if (!f) break;
+          ok = fclose(f) == 0;
+          f = nullptr;
+          dirty = false;
+          sdState = app::SD_READY;
+          break;
+      }
+    }
+
+    const uint32_t now = millis();
+    if (ok && f && dirty && now - lastSync >= 2000) {   // at most two seconds are lost if the power goes
+      ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+      lastSync = now;
+      dirty = false;
+    }
+    if (ok && !dirty && now - lastCheck >= 3000) {   // nothing being written: is the card still there?
+      lastCheck = now;
+      ok = sdmmc_get_status(card) == ESP_OK;
+    }
+    if (!ok) {
+      if (f) fclose(f);
+      f = nullptr;
+      dirty = false;
+      if (sdmmc_get_status(card) == ESP_OK) {
+        // Still there, so it is the writing that failed. Trying again would only
+        // litter the card with empty files: wait for it to be taken out.
+        refusing = true;
+        sdState = app::SD_FULL;
+      } else {   // pulled out: let go of it and look for the next one
+        esp_vfs_fat_sdcard_unmount(SD_MOUNT, card);
+        card = nullptr;
+        sdState = app::SD_NONE;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+    }
+  }
+}
+
+static bool logSend(LogOp op, uint16_t gen, const char* text) {
+  static LogMsg m;
+  m.op = op;
+  m.gen = gen;
+  snprintf(m.text, sizeof(m.text), "%s", text ? text : "");
+  return xQueueSend(logQ, &m, 0) == pdTRUE;
+}
+
+// Called from the loop: starts a file for each target, feeds it while the
+// nodes are tracking, and closes it when the hunt is over.
+static void logLoop(uint32_t now) {
+  static bool open = false;
+  static uint16_t openGen = 0;
+  static uint8_t openMac[6];
+  static char lastCtx[sizeof(LogMsg::text)];
+  static uint32_t lastRow = 0;
+  static size_t loggedReadings = 0;
+  static char line[sizeof(LogMsg::text)];
+
+  const uint8_t state = sdState;   // state first, then the mount number (the SD task sets them the other way round)
+  const uint16_t gen = sdGen;
+  const bool mounted = state == app::SD_READY || state == app::SD_LOGGING;
+
+  app::SdCard sd;
+  sd.state = (app::SdState)state;
+  sd.fileNo = sdFileNo;
+  sd.rows = sdRows;
+  sd.dropped = sdDropped;
+  app::sdStatus(A, sd, now);
+
+  if (open && (gen != openGen || !mounted)) open = false;   // that card is gone, and the file with it
+  if (open && (!A.hasTarget || memcmp(openMac, A.target, 6) != 0)) {
+    if (!logSend(LOG_CLOSE, openGen, nullptr)) return;   // no room: close it next time round, and add nothing meanwhile
+    open = false;
+  }
+  if (!open) {
+    if (!A.hasTarget || !mounted || !app::tracking(A)) return;
+    if (!logSend(LOG_OPEN, gen, nullptr)) return;
+    open = true;
+    openGen = gen;
+    memcpy(openMac, A.target, 6);
+    lastCtx[0] = 0;
+    loggedReadings = 0;
+    lastRow = 0;
+    sdDropped = 0;
+  }
+  if (!app::tracking(A) || (lastRow && now - lastRow < 250)) return;
+  lastRow = now ? now : 1;
+
+  // What is being hunted and how the antennas are set, again whenever it changes.
+  app::logContext(A, line, sizeof(line));
+  if (strcmp(line, lastCtx) != 0) {
+    if (!logSend(LOG_LINE, openGen, line)) return;
+    memcpy(lastCtx, line, sizeof(lastCtx));
+  }
+  // Tapped map readings are single events, so each gets a line of its own.
+  if (!A.surveyGps) {
+    if (A.survey.size() < loggedReadings) {
+      snprintf(line, sizeof(line), "# readings cut back to %u\n", (unsigned)A.survey.size());
+      if (logSend(LOG_LINE, openGen, line)) loggedReadings = A.survey.size();
+    }
+    while (loggedReadings < A.survey.size()) {
+      const wsl::MapPoint& p = A.survey[loggedReadings];
+      snprintf(line, sizeof(line), "# reading %u x=%.2f y=%.2f rssi=%.1f\n", (unsigned)loggedReadings + 1, p.x, p.y,
+               p.rssi);
+      if (!logSend(LOG_LINE, openGen, line)) break;
+      loggedReadings++;
+    }
+  } else {
+    loggedReadings = A.survey.size();
+  }
+
+  wsl::LogRow row;
+  app::logRow(A, now, row);
+  if (!wsl::logLine(line, sizeof(line), row) || !logSend(LOG_LINE, openGen, line)) sdDropped = sdDropped + 1;
+}
+
 // ---------------------------------------------------------------- settings
 
 struct Saved {
   uint32_t magic;
   float cal[WSL_MAX_NODES], angle[WSL_MAX_NODES], mx[WSL_MAX_NODES], my[WSL_MAX_NODES];
   float nExp, mapSize;
-  uint8_t mute, anglesCustom, useGps, originSet, ringN, remotes, spare[2];
+  uint8_t mute, anglesCustom, useGps, originSet, ringN, remotes, flip, spare;
   double lat0, lon0;
 };
 static constexpr uint32_t SAVED_MAGIC = 0x57534C33;   // "WSL3"
@@ -475,6 +792,7 @@ static void loadPrefs() {
   A.originSet = s.originSet;
   A.ringN = s.ringN <= WSL_MAX_WIRED ? s.ringN : 0;
   A.remotes = s.remotes;
+  A.flip = (s.flip != 0) != (SCREEN_FLIP != 0);   // stored as "not this build's default"
   A.lat0 = s.lat0;
   A.lon0 = s.lon0;
 }
@@ -496,6 +814,7 @@ static void savePrefs() {
   s.originSet = A.originSet;
   s.ringN = A.ringN;
   s.remotes = A.remotes;
+  s.flip = A.flip != (SCREEN_FLIP != 0);
   s.lat0 = A.lat0;
   s.lon0 = A.lon0;
   prefs.putBytes("cfg", &s, sizeof(s));
@@ -520,7 +839,11 @@ void setup() {
   Wire.setTimeOut(20);
 
   prefs.begin("wsl", false);
+  A.flip = SCREEN_FLIP;
   loadPrefs();
+
+  logQ = xQueueCreate(24, sizeof(LogMsg));
+  xTaskCreatePinnedToCore(sdTask, "sd", 12288, nullptr, 1, nullptr, 0);
   setupScreen();   // last: starts the touch task
 }
 
@@ -572,6 +895,13 @@ void loop() {
     if (!e.down) break;   // a tap can change the screen: draw it before taking the next one
   }
   app::tick(A, now);
+  if (A.flip != flipApplied) setFlip(A.flip);
+
+  const int pct = battPct;
+  A.batt.known = pct >= 0;
+  A.batt.percent = (uint8_t)(pct < 0 ? 0 : pct > 100 ? 100 : pct);
+  A.batt.charging = battCharging;
+  logLoop(now);
 
   if (touched || now - lastDraw >= framePeriodMs()) {
     lastDraw = now;

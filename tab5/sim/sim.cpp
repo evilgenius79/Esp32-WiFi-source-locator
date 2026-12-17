@@ -44,6 +44,11 @@ int main(int argc, char** argv) {
 
   app::App a;
   uint32_t now = 1000;
+  a.batt.known = true;
+  a.batt.percent = 78;
+  app::SdCard sd;
+  sd.state = app::SD_READY;
+  app::sdStatus(a, sd, now);
   snprintf(name, sizeof(name), "%s/0_no_nodes", out);
   shot(a, now, name);
 
@@ -81,6 +86,9 @@ int main(int argc, char** argv) {
   shot(a, now, name);
 
   tap(a, 1280 - 496 + 50, 720 - 60, now);   // Hunt
+  sd.state = app::SD_LOGGING;
+  sd.fileNo = 7;
+  app::sdStatus(a, sd, now);
   // Source at 60 degrees, with slow fading.
   for (int step = 0; step < 300; step++) {
     now += 100;
@@ -95,6 +103,17 @@ int main(int argc, char** argv) {
   }
   snprintf(name, sizeof(name), "%s/3_hunt", out);
   shot(a, now, name);
+  sd.rows = 119;
+  app::sdStatus(a, sd, now);
+  {   // what the SD card log holds at this point
+    char line[251];
+    wsl::LogRow row;
+    app::logContext(a, line, sizeof(line));
+    printf("log: %s", line);
+    app::logRow(a, now, row);
+    if (!wsl::logLine(line, sizeof(line), row)) snprintf(line, sizeof(line), "(row did not fit)\n");
+    printf("log: %s", line);
+  }
 
   tap(a, 8 + 3 * 168 + 80, 30, now);   // Nodes tab
   snprintf(name, sizeof(name), "%s/5_nodes", out);
@@ -196,6 +215,20 @@ int main(int argc, char** argv) {
       printf("FAIL: GPS mapping did not locate the source\n");
       rc = 1;
     }
+    {
+      char line[251];
+      wsl::LogRow row;
+      app::logRow(b, t + 100, row);
+      if (!wsl::logLine(line, sizeof(line), row)) snprintf(line, sizeof(line), "(row did not fit)\n");
+      printf("log: %s", line);
+      if (!row.fix || !row.dateValid || !row.estGeo || !row.posValid) {
+        printf("FAIL: the GPS log row is missing its position, time or estimate\n");
+        rc = 1;
+      }
+    }
+    b.batt.known = true;
+    b.batt.percent = 23;
+    b.batt.charging = true;
     snprintf(name, sizeof(name), "%s/6_map_gps", out);
     shot(b, t, name);
     tap(b, 8 + 3 * 168 + 80, 30, t);   // Nodes tab shows the receiver status

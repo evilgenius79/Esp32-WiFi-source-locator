@@ -10,13 +10,17 @@
 #
 #   tools/build_firmware.sh                              six XIAO C3 nodes, one-edge wiring (D10/D8)
 #   BOARD=s3 WIRING=standard NODES=4 tools/build_firmware.sh
+#   FLIP=1 NODES=0 tools/build_firmware.sh               only the Tab5, screen turned 180 degrees
 #
 # BOARD is c3, s3 or c6. WIRING is one-edge (D10/D8) or standard (D4/D5).
+# FLIP=1 makes the Tab5 start with its screen upside down, for one mounted the
+# other way up ("Flip screen" on the Nodes tab changes it afterwards either way).
 set -e
 cd "$(dirname "$0")/.."
 BOARD=${BOARD:-c3}
 WIRING=${WIRING:-one-edge}
 NODES=${NODES:-6}
+FLIP=${FLIP:-0}
 PIO_HOME=${PLATFORMIO_CORE_DIR:-$HOME/.platformio}
 ESPTOOL="python3 $PIO_HOME/packages/tool-esptoolpy/esptool.py"
 BOOT_APP0="$PIO_HOME/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
@@ -42,5 +46,7 @@ while [ "$id" -lt "$NODES" ]; do
   id=$((id + 1))
 done
 
-(cd tab5 && pio run >/dev/null 2>&1) || { echo "Tab5 build failed"; exit 1; }
-merge esp32p4 0x2000 tab5/.pio/build/tab5 firmware/tab5.bin
+TAB5=tab5
+[ "$FLIP" = "1" ] && TAB5=tab5-flipped
+(cd tab5 && PLATFORMIO_BUILD_FLAGS="-DSCREEN_FLIP=$FLIP" pio run >/dev/null 2>&1) || { echo "Tab5 build failed"; exit 1; }
+merge esp32p4 0x2000 tab5/.pio/build/tab5 "firmware/$TAB5.bin"

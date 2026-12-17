@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "wsl_locate.h"
+#include "wsl_log.h"
 #include "wsl_nmea.h"
 #include "wsl_proto.h"
 
@@ -58,6 +59,31 @@ struct Gps {
   double lat = 0, lon = 0;
   uint32_t lastFixMs = 0;
   char port[24] = {0};       // e.g. "G38 @ 115200", or what the search is doing
+  bool timeValid = false, dateValid = false;   // UTC, as the receiver reports it
+  uint16_t year = 0;
+  uint8_t month = 0, day = 0, hour = 0, minute = 0, second = 0;
+};
+
+// Read by the hardware layer, shown by the UI.
+struct Battery {
+  bool known = false;        // there is a battery and it could be read
+  uint8_t percent = 0;       // estimated from its voltage, so only a rough guide
+  bool charging = false;
+};
+
+enum SdState : uint8_t {
+  SD_NONE,        // no card in the slot
+  SD_UNREADABLE,  // a card, but not one we can read (not FAT32)
+  SD_FULL,        // a card that will not take data: full, locked or faulty
+  SD_READY,       // card in, nothing being logged
+  SD_LOGGING,     // a hunt is being written to it
+};
+
+struct SdCard {
+  SdState state = SD_NONE;
+  uint16_t fileNo = 0;       // huntNNNN.csv
+  uint32_t rows = 0;         // written to that file
+  uint32_t dropped = 0;      // rows lost because the card could not keep up
 };
 
 struct Btn {
@@ -71,6 +97,7 @@ struct App {
   bool anglesCustom = false;
   uint8_t ringN = 0;       // antennas in the ring; it grows as nodes appear, never shrinks by itself
   bool remotes = false;    // remote (ESP-NOW) nodes in use: makes one wired node transmit beacons
+  bool flip = false;       // screen turned 180 degrees, for a Tab5 mounted the other way up
 
   // Scan
   std::vector<Dev> devs;
@@ -141,6 +168,9 @@ struct App {
   uint32_t lastTouchMs = 0;
   bool prefsDirty = false;
 
+  Battery batt;
+  SdCard sd;
+
   // Timing, filled in by the hardware layer and shown on the Nodes screen.
   struct Perf {
     uint16_t drawMs = 0, pushMs = 0, fps = 0, busPct = 0;
@@ -157,6 +187,7 @@ void feedTrack(App& a, int node, uint32_t count, int32_t sum, uint32_t now);
 void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now);
 void gpsStatus(App& a, bool present, const char* port);         // receiver found / lost / being searched for
 void gpsUpdate(App& a, const wsl::GpsFix& f, uint32_t now);      // after each position sentence
+void sdStatus(App& a, const SdCard& s, uint32_t now);            // what the SD card is doing
 
 // --- logic
 void tick(App& a, uint32_t now);
@@ -165,6 +196,11 @@ bool gpsMode(const App& a);                        // map readings come from GPS
 void desiredMode(const App& a, bool relay, WslModeArgs& out);
 void setTarget(App& a, const Dev& d);
 int beepIntervalMs(const App& a, int* freqOut);    // 0 = silent
+
+// --- SD card log (see wsl_log.h): what is being hunted and how the antennas
+// are set up, as a comment line, and the current sample as a row.
+void logContext(const App& a, char* out, size_t n);
+void logRow(const App& a, uint32_t now, wsl::LogRow& out);
 
 // --- UI
 void draw(App& a, lgfx::LovyanGFX& g, uint32_t now);

@@ -19,6 +19,11 @@ struct GpsFix {
   float speed = 0;           // m/s over ground
   float course = 0;          // degrees true, direction of travel
   bool courseValid = false;
+  bool timeValid = false;    // UTC time of day, from GGA or RMC
+  uint8_t hour = 0, minute = 0, second = 0;
+  bool dateValid = false;    // UTC date, from RMC
+  uint16_t year = 0;
+  uint8_t month = 0, day = 0;
 };
 
 inline const char* gpsQualityName(uint8_t q) {
@@ -34,7 +39,7 @@ inline const char* gpsQualityName(uint8_t q) {
 }
 
 // Feed it the receiver's bytes one at a time. Understands GGA (position, fix
-// quality, satellites) and RMC (speed, course) from any constellation prefix
+// quality, satellites, time) and RMC (speed, course, date) from any constellation prefix
 // ($GP, $GN, $GA ...). Sentences without a valid checksum are ignored.
 class NmeaParser {
  public:
@@ -79,6 +84,32 @@ class NmeaParser {
     return -1;
   }
 
+  static bool two(const char* p, int& out) {
+    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return false;
+    out = (p[0] - '0') * 10 + (p[1] - '0');
+    return true;
+  }
+
+  // "hhmmss" or "hhmmss.ss"
+  void utcTime(const char* f) {
+    int h, m, s;
+    if (!two(f, h) || !two(f + 2, m) || !two(f + 4, s) || h > 23 || m > 59 || s > 60) return;
+    fix.hour = (uint8_t)h;
+    fix.minute = (uint8_t)m;
+    fix.second = (uint8_t)s;
+    fix.timeValid = true;
+  }
+
+  // "ddmmyy"
+  void utcDate(const char* f) {
+    int d, m, y;
+    if (!two(f, d) || !two(f + 2, m) || !two(f + 4, y) || d < 1 || d > 31 || m < 1 || m > 12) return;
+    fix.day = (uint8_t)d;
+    fix.month = (uint8_t)m;
+    fix.year = (uint16_t)(2000 + y);
+    fix.dateValid = true;
+  }
+
   // "ddmm.mmmm" / "dddmm.mmmm" -> degrees
   static bool angle(const char* f, const char* hemi, double& out) {
     if (!f[0] || !hemi[0]) return false;
@@ -120,6 +151,8 @@ class NmeaParser {
     if (!strcmp(type, "GGA") && n >= 10) {
       sawGga_ = true;
       fix.quality = (uint8_t)atoi(f[6]);
+      fix.timeValid = false;   // a receiver without a fix may be reporting a clock it never set
+      if (fix.quality > 0) utcTime(f[1]);
       fix.sats = (uint8_t)atoi(f[7]);
       if (f[8][0]) fix.hdop = strtof(f[8], nullptr);
       double lat, lon;
@@ -136,6 +169,9 @@ class NmeaParser {
 
     if (!strcmp(type, "RMC") && n >= 9) {
       const bool ok = f[2][0] == 'A';
+      fix.timeValid = false;
+      if (ok) utcTime(f[1]);
+      if (ok && n >= 10) utcDate(f[9]);
       if (ok && f[7][0]) fix.speed = strtof(f[7], nullptr) * 0.514444f;   // knots -> m/s
       fix.courseValid = ok && f[8][0];
       if (fix.courseValid) fix.course = strtof(f[8], nullptr);

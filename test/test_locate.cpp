@@ -10,6 +10,7 @@
 
 #include "wsl_frame.h"
 #include "wsl_locate.h"
+#include "wsl_log.h"
 #include "wsl_nmea.h"
 #include "wsl_proto.h"
 
@@ -321,6 +322,81 @@ static void testNmea() {
   CHECK(!r.fix.valid, "RMC void clears the fix");
 }
 
+static void testNmeaTime() {
+  wsl::NmeaParser p;
+  CHECK(!p.fix.timeValid && !p.fix.dateValid, "no time before the first sentence");
+  feedAll(p, nmea("GNGGA,123519.00,4807.0380123,N,01131.0004567,E,4,24,0.6,545.4,M,46.9,M,1.0,0000"));
+  CHECK(p.fix.timeValid && p.fix.hour == 12 && p.fix.minute == 35 && p.fix.second == 19, "GGA gives the time");
+  CHECK(!p.fix.dateValid, "GGA carries no date");
+  feedAll(p, nmea("GNRMC,235959.50,A,4807.0000,N,01131.0000,E,2.72,084.4,171226,,,A"));
+  CHECK(p.fix.hour == 23 && p.fix.minute == 59 && p.fix.second == 59, "RMC gives the time");
+  CHECK(p.fix.dateValid && p.fix.year == 2026 && p.fix.month == 12 && p.fix.day == 17, "RMC gives the date");
+
+  wsl::NmeaParser q;   // a receiver with no fix yet: empty fields, or the clock it woke up with
+  feedAll(q, nmea("GNGGA,,,,,,0,00,99.99,,,,,,"));
+  feedAll(q, nmea("GNRMC,,V,,,,,,,,,,N"));
+  feedAll(q, nmea("GNGGA,000012.00,,,,,0,00,99.99,,,,,,"));
+  feedAll(q, nmea("GNRMC,000012.00,V,,,,,,,060180,,,N"));
+  CHECK(!q.fix.timeValid && !q.fix.dateValid, "time and date are not taken from a receiver without a fix");
+
+  feedAll(q, nmea("GNRMC,12,A,4807.0000,N,01131.0000,E,2.72,084.4,3,,,A"));
+  feedAll(q, nmea("GNRMC,996199.00,A,4807.0000,N,01131.0000,E,2.72,084.4,321326,,,A"));
+  CHECK(!q.fix.timeValid && !q.fix.dateValid, "short and impossible time fields are ignored");
+
+  feedAll(p, nmea("GNGGA,,,,,,0,00,99.99,,,,,,"));
+  CHECK(!p.fix.timeValid, "the time goes stale when the fix is lost");
+  CHECK(p.fix.dateValid, "the date is kept");
+}
+
+static int fieldCount(const char* s) {
+  int n = 1;
+  for (; *s; s++) n += *s == ',';
+  return n;
+}
+
+static void testLog() {
+  char line[251];
+  const int cols = fieldCount(wsl::logHeader());
+  CHECK(cols == 28, "log header has 28 columns");
+
+  wsl::LogRow empty;
+  empty.ms = 1234;
+  CHECK(wsl::logLine(line, sizeof(line), empty) > 0, "an empty row is written");
+  CHECK(!strcmp(line, "1234,,,,,,,,,,,,,,,,,,,,,,,,,,,0\n"), "unknown values are left blank");
+  CHECK(fieldCount(line) == cols, "an empty row has as many fields as the header");
+
+  wsl::LogRow r;
+  r.ms = 4000000000u;
+  r.timeValid = r.dateValid = true;
+  r.year = 2026; r.month = 12; r.day = 17; r.hour = 9; r.minute = 5; r.second = 7;
+  r.fix = true; r.lat = -33.8567891; r.lon = -151.2094567; r.quality = 4; r.sats = 31; r.hdop = 0.6f;
+  r.courseValid = true; r.course = 359.9f;
+  r.live = true; r.rssi = -66.25f;
+  r.bearingValid = true; r.bearing = 140.04f; r.conf = 0.654f;
+  r.rawValid = true; r.rawBearing = 133.3f; r.rawConf = 1.0f;
+  for (int i = 0; i < wsl::LOG_ANTENNAS; i++) {
+    r.antValid[i] = true;
+    r.ant[i] = -100.5f - i;
+  }
+  r.posValid = true; r.posX = -1234.56f; r.posY = 987.65f;
+  r.estValid = r.estGeo = true; r.estX = -1999.99f; r.estY = 1999.99f; r.estLat = -33.8612345; r.estLon = -151.2154321;
+  r.readings = 56;
+  const int len = wsl::logLine(line, sizeof(line), r);
+  CHECK(len > 0 && len == (int)strlen(line) && line[len - 1] == '\n', "the longest row fits its buffer");
+  CHECK(fieldCount(line) == cols, "a full row has as many fields as the header");
+  CHECK(!strncmp(line, "4000000000,2026-12-17T09:05:07Z,-33.8567891,-151.2094567,4,31,0.6,359.9,-66.2,140.0,0.65,133.3,1.00,-100.5,",
+                 strlen("4000000000,2026-12-17T09:05:07Z,-33.8567891,-151.2094567,4,31,0.6,359.9,-66.2,140.0,0.65,133.3,1.00,-100.5,")),
+        "values are written in their columns");
+  CHECK(strstr(line, ",-1234.56,987.65,-1999.99,1999.99,-33.8612345,-151.2154321,56\n") != nullptr, "map columns close the row");
+
+  r.dateValid = false;
+  wsl::logLine(line, sizeof(line), r);
+  CHECK(!strncmp(line, "4000000000,09:05:07,", 20), "time without a date is written as a time");
+
+  char tiny[40];
+  CHECK(wsl::logLine(tiny, sizeof(tiny), r) == 0, "a row that does not fit is refused, not cut short");
+}
+
 static void testGeo() {
   const double lat0 = 47.6205, lon0 = -122.3493;
   float x, y;
@@ -344,6 +420,8 @@ static void testGeo() {
 int main() {
   testFrames();
   testNmea();
+  testNmeaTime();
+  testLog();
   testGeo();
   testBearing();
   testSpinCal();

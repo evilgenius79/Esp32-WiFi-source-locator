@@ -28,8 +28,8 @@ This is a new project. Please read this before you buy parts.
 
 | Part | State |
 | --- | --- |
-| Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit. |
-| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. The Tab5 finds all six and the Scan screen lists real networks and clients. **Hunt, Map, GPS and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
+| Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit. The table stand is newer and has not been printed yet. |
+| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt shows a bearing to the chosen one; how accurate that bearing is has not been measured. **Map, GPS, the SD card log, the battery read-out, the screen flip and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
 | Locating maths, 802.11 frame parser, GPS parser | Unit-tested on a PC. |
 | Screens | Checked in a PC preview with simulated signals. |
 
@@ -3872,12 +3872,13 @@ For the build shown here, with six antennas:
 | 6 | Seeed XIAO ESP32-C3, -S3 or -C6 | Any mix. One per antenna. |
 | 6 | 2.4 GHz PCB Yagi antenna with SMA connector | The holder is drawn for boards 50 mm wide at the connector end and 2 mm thick. See [Antennas](#antennas). |
 | 6 | U.FL to SMA lead, 10 to 15 cm | XIAO to antenna |
-| 1 | Printed holder | Five part designs, 13 pieces. See [hardware/](hardware/README.md). |
+| 1 | Printed holder | Five part designs, 13 pieces, plus an optional table stand. See [hardware/](hardware/README.md). |
 | 24 | M3 x 12 screws, 20 M3 nuts, 6 small cable ties | 20 screws cap or pan head, 4 countersunk |
 | 1 | I2C splitter board, or a scrap of stripboard | The junction for the four shared wires. A plain pin-header "I2C expansion board" with a Grove socket is ideal. |
 | | Thin hook-up wire, heat-shrink tube | Solder the joints; push-on jumper sockets work loose in a handheld |
 | 1 | Capacitor, 470 to 1000 uF, 10 V or more | Optional. Across 5V and GND at the junction. |
 | 0-1 | GPS, GNSS or RTK receiver with a 3.3 V serial output | Optional. See [GPS receiver](#gps-receiver-optional). |
+| 0-1 | microSD card, formatted FAT32 | Optional. Every hunt is logged to it. See [SD card log](#sd-card-log-optional). |
 | 0-8 | Extra XIAOs and USB power banks | Optional remote nodes for the map |
 
 The firmware accepts 3 to 8 antennas. The printable holder is drawn for six.
@@ -3896,6 +3897,7 @@ Full instructions, settings and assembly steps are in
 | [cradle.stl](hardware/stl/cradle.stl) | 1 | 200 x 99 x 33 |
 | [latch.stl](hardware/stl/latch.stl) | 4 | 20 x 9 x 3 |
 | [handle.stl](hardware/stl/handle.stl) | 1 | 72 x 72 x 112 |
+| [stand.stl](hardware/stl/stand.stl) | 1, optional | 190 x 190 x 74 |
 
 All parts print without supports in PETG or PLA. If your antenna boards are a
 different size, change two numbers in
@@ -3937,6 +3939,9 @@ as the id, for example `"-DNODE_ID=0 -DSAME_SIDE_WIRING"`.
   the id, which is stored on the node.
 - **Tab5 will not accept an upload:** hold its reset button for about two
   seconds until the LED blinks quickly, then try again.
+- **Tab5 mounted the other way up:** tap **Flip screen** on the Nodes tab; it
+  is remembered. To make it the starting state, build the Tab5 with
+  `PLATFORMIO_BUILD_FLAGS="-DSCREEN_FLIP=1"`.
 
 ### 3. Wire it
 
@@ -3994,6 +3999,10 @@ Connect the splitter's power rail to the XIAO's **5V** pad, never to 3V3.
 - **Unplug the Tab5's cable from the junction before connecting any XIAO to a
   computer.** A XIAO's 5V pad is joined to its USB socket, so otherwise the
   computer feeds 5 V back into the tablet.
+- The top bar shows the Tab5's battery level and whether it is charging. The
+  level is worked out from the battery voltage, so treat it as a rough guide:
+  it reads high while charging and sags under load. The battery charges through
+  the Tab5's USB-C socket, also while the locator is running.
 
 #### Before you solder all six
 
@@ -4010,7 +4019,8 @@ Connect the splitter's power rail to the XIAO's **5V** pad, never to 3V3.
 The firmware is young, so check these in order:
 
 1. The Tab5 shows the Scan screen in landscape. If it says "No sensor nodes
-   found", check the wiring notes above.
+   found", check the wiring notes above. If the picture is upside down for the
+   way your Tab5 sits in the holder, tap **Flip screen** on the Nodes tab.
 2. The Nodes tab lists every node with the right board type. *Errors* counts
    every exchange that had to be repeated; a few now and then are normal, a
    number that climbs steadily on one node points at that node's wiring.
@@ -4115,10 +4125,47 @@ PLATFORMIO_BUILD_FLAGS="-DGPS_RX_PIN=38 -DGPS_BAUD=115200" pio run -t upload
 ```
 
 The receiver must output **GGA** sentences, which carry position and fix
-quality. **RMC** adds your direction of travel. The fix type is shown as GPS,
+quality. **RMC** adds your direction of travel, and the date for the SD card
+log. The fix type is shown as GPS,
 DGPS, RTK float or RTK fixed. The Tab5 does not supply RTK corrections; an
 uncorrected fix of about a metre is already finer than signal strength can
 locate a transmitter.
+
+## SD card log (optional)
+
+Put a microSD card in the Tab5's slot and every hunt is written to it, so you
+can look at a search afterwards in a spreadsheet or plot it on a map. Without a
+card everything works as before.
+
+- **The card must be FAT32.** Cards up to 32 GB normally are. Larger ones come
+  formatted as exFAT and have to be reformatted; the Nodes tab says *not
+  readable* if it cannot use the card.
+- **One file per target:** `wsl/hunt0001.csv`, `hunt0002.csv` and so on. A file
+  starts when you begin hunting or mapping a device and ends when you tap
+  **Stop** or pick another one. A message shows the file name, and the Nodes
+  tab shows it with a running row count.
+- **Four rows a second** while the nodes are tracking, about 2 MB an hour.
+- Rows reach the card every two seconds. Tap **Stop** before pulling the card
+  or switching off, or the last two seconds may be missing.
+
+| Column | Meaning |
+| --- | --- |
+| `ms` | Milliseconds since the Tab5 was switched on |
+| `utc` | Date and time from the GPS receiver, if there is one |
+| `lat`, `lon`, `fix`, `sats`, `hdop` | GPS position and its quality (`fix`: 1 GPS, 2 DGPS, 4 RTK fixed, 5 RTK float) |
+| `course` | Direction of travel in degrees, while walking |
+| `rssi` | Signal strength of the target on the strongest antenna, dBm |
+| `bearing`, `conf` | The arrow on the Hunt screen: degrees clockwise from straight ahead, and confidence 0 to 1 |
+| `raw_bearing`, `raw_conf` | The same from that instant's readings alone, before smoothing |
+| `a0` ... `a7` | Signal strength on each antenna, dBm, after calibration |
+| `pos_x`, `pos_y` | Your position on a GPS map, metres east and north of its origin |
+| `est_x`, `est_y`, `est_lat`, `est_lon` | Where the map puts the source |
+| `readings` | Map readings taken so far |
+
+A field is left empty when its value is not known at that moment. Lines that
+start with `#` are notes: the target's address, name and channel, each
+antenna's direction and calibration, and each reading tapped on the map. A new
+note is written whenever one of those changes.
 
 ## Remote nodes (optional)
 
@@ -4146,7 +4193,7 @@ remote node send short broadcast packets on the target's channel.
 | `node/` | XIAO firmware: packet sniffer, I2C slave, ESP-NOW relay and remote node |
 | `tab5/` | Tab5 firmware: `main.cpp` (hardware), `app.cpp` (logic and screens) |
 | `tab5/sim/` | PC preview that renders the screens to image files |
-| `common/` | Shared code: wire protocol, 802.11 frame parser, NMEA parser, locating maths |
+| `common/` | Shared code: wire protocol, 802.11 frame parser, NMEA parser, locating maths, log format |
 | `test/` | Unit tests that run on a PC |
 | `hardware/` | The printable holder: OpenSCAD model, print files, assembly notes |
 | `hardware/viewer/`, `docs/viewer/` | Source and output of the interactive 3D viewer |
@@ -4161,6 +4208,7 @@ tab5/sim/build.sh
 
 # Ready-to-flash firmware files in firmware/, one per node id plus the Tab5.
 # Each is a complete image to write at address 0x0 with esptool or a browser flasher.
+# FLIP=1 builds the Tab5 with its screen turned 180 degrees.
 tools/build_firmware.sh
 
 # Print files, pictures and the 3D viewer, after changing hardware/holder.scad

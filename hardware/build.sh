@@ -7,7 +7,7 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p stl ../docs
-for p in hub clamp cradle latch handle; do
+for p in hub clamp cradle latch handle stand; do
   openscad -o "stl/$p.stl" --export-format binstl -D "part=\"$p\"" holder.scad 2>&1 | grep -E "ERROR|WARNING" || true
   echo "stl/$p.stl"
 done
@@ -25,6 +25,7 @@ im.save('../docs/$1.png', optimize=True)"
 shot holder          assembly "0,0,30,58,0,25,840"
 shot holder_top      top      "0,-4,0,0,0,0,1080"
 shot holder_exploded exploded "0,0,40,62,0,25,1250"
+shot stand           docked   "0,0,-30,72,0,25,1050"
 
 # the interactive 3D viewer (docs/viewer) and the small model inside the main README
 python3 viewer/build.py

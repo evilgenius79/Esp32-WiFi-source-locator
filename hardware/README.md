@@ -2,6 +2,7 @@
 
 One handheld unit for the whole locator: six Yagi antenna boards as spokes, six
 XIAOs, the Tab5 tilted towards you, a GPS antenna shelf and a pistol grip.
+A separate [stand](#stand-optional) lets you put it down.
 
 ![Assembled holder](../docs/holder.png)
 
@@ -10,8 +11,8 @@ XIAOs, the Tab5 tilted towards you, a GPS antenna shelf and a pistol grip.
 | ![Top view](../docs/holder_top.png) | ![Exploded view](../docs/holder_exploded.png) |
 
 > **Printed and assembled once** from the files here: the antennas, tablet,
-> cradle and handle all fitted. The XIAO bays are the one feature not yet tried
-> with real boards. The model is drawn for antenna boards 50 mm wide at the
+> cradle, handle and XIAO boards all fitted. The stand was added later and has
+> not been printed yet. The model is drawn for antenna boards 50 mm wide at the
 > connector end and 2 mm thick; if yours differ, change `ant_w_back` and `ant_t`
 > and re-export.
 
@@ -40,6 +41,10 @@ The Customizer panel (Window > Customizer) shows them as fields.
 | `tab_tilt` | 20 | How far the screen leans back towards you, in degrees |
 | `corner` | 16 | Length of the tablet corner brackets. Shorten it if one covers a port you need. |
 | `gps_shelf`, `gps_w`, `gps_d` | on, 60, 56 | Shelf for the GPS antenna, left of the tablet |
+| `stand_r` | 95 | Radius of the stand's foot ring. Wider is steadier; 95 needs a 190 mm bed. |
+| `stand_depth` | 70 | How much of the handle goes into the stand's socket |
+| `stand_fit` | 1.4 | Play between handle and socket, on the diameter. Raise it if the handle sticks. |
+| `stand_slots` | on | Slots in the socket, front and back, for a lanyard through the handle |
 
 `ant_w_back` and `ant_t` matter most: they set the clamp height and the slot the
 board sits in. After changing anything, run `hardware/build.sh stl`, or pick
@@ -54,6 +59,7 @@ each part in the `part` setting, press F6, and export it.
 | [`cradle`](stl/cradle.stl) | 1 | 200 x 99 x 33 | Flat. 141 x 99 with `gps_shelf = false`, for smaller printers. |
 | [`latch`](stl/latch.stl) | 4 | 20 x 9 x 3 | Flat. |
 | [`handle`](stl/handle.stl) | 1 | 72 x 72 x 112 | Flange down, grip pointing up. |
+| [`stand`](stl/stand.stl) | 1 | 190 x 190 x 74 | Optional. Foot ring down, socket pointing up. |
 
 All parts are drawn to print **without supports**. PETG or PLA, 0.2 mm layers,
 3 walls, 20 to 30 % infill. Do not use carbon-fibre or metal-filled filament:
@@ -97,13 +103,34 @@ The latch screws cut their own thread in the plastic; do not overtighten them.
    the four countersunk screws.
 7. **Tablet.** Bring the wires up through the hole in the cradle, plug them in,
    drop the Tab5 between the corner posts with its top edge towards the front,
-   and swing the four latches over its corners.
+   and swing the four latches over its corners. If the battery or the cables
+   only fit with the Tab5 the other way round, mount it that way and tap
+   **Flip screen** on the Nodes tab: the picture turns, and the antenna
+   directions still count from straight ahead.
 8. **GPS antenna.** Tie or tape it to the shelf.
 
 Antenna 0 points forwards, away from you, and the numbers go clockwise seen
 from above. That matches the firmware's default layout, so the Nodes tab needs
 no changes. If you ever take the antennas off, put each one back in the same
 slot and run Spin cal again.
+
+## Stand (optional)
+
+![The locator standing in its stand](../docs/stand.png)
+
+With the grip on, the unit cannot be put down without resting on its antennas.
+The stand is a foot with a socket: lower the handle into it and the unit stands
+upright with the antennas level, about 12 cm above the table.
+
+- The handle is a loose fit and rests on the socket floor, so the unit lifts
+  straight out with one hand. If it sticks on your print, raise `stand_fit`.
+- The two slots are for a lanyard tied through the hole in the handle. They
+  face front and back, like the hole.
+- The foot ring is 190 mm across, a little over half the width of the unit. It
+  stands securely, but a hard knock on an antenna tip can still tip it. For a
+  steadier foot on a larger printer, raise `stand_r`; on a smaller one, lower
+  it.
+- Stick-on rubber feet under the ring stop it sliding on a smooth table.
 
 ## Design notes
 
