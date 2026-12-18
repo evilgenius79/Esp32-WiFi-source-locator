@@ -28,7 +28,7 @@ This is a new project. Please read this before you buy parts.
 
 | Part | State |
 | --- | --- |
-| Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit. The table stand is newer and has not been printed yet. |
+| Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit; the cradle's corner brackets had to be notched by hand to free the Tab5's power button and Port A, and the print file has since been changed to match. That changed cradle and the newer table stand have not been printed yet. |
 | Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt shows a bearing to the chosen one; how accurate that bearing is has not been measured. The battery read-out and the flipped screen work on that build. **Map, GPS, the SD card log and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
 | Locating maths, 802.11 frame parser, GPS parser | Unit-tested on a PC. |
 | Screens | Checked in a PC preview with simulated signals. |

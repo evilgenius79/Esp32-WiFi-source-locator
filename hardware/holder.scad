@@ -31,7 +31,9 @@ tab_t    = 12;   // Tab5 body thickness, without battery
 tab_lift = 16;   // gap behind the tablet for the battery pack and header wires
 tab_tilt = 20;   // degrees the screen leans back towards you
 fit      = 0.5;  // total play around the tablet
-corner   = 16;   // how far the corner brackets run along each edge (shorten to free a port)
+corner   = 16;   // how far the corner brackets run along the long edges
+corner_end = 4;  // ...and along the short edges, beside the tablet. Short on purpose: see corner_post()
+end_drop = 2;    // the rest of each short-edge wall stops this far below the tablet, leaving room for a plug
 
 /* [GPS shelf] */
 gps_shelf = true;
@@ -195,9 +197,17 @@ module hub() {
 // ---------------------------------------------------------------- cradle (tablet tray)
 
 module corner_post(sx, sy) {
-  // L-shaped walls around the tablet corner
+  // L-shaped walls around the tablet corner. Along the long edge the wall is
+  // full height all the way.
   translate([sx > 0 ? hw - corner : -hw - 3, sy > 0 ? hd : -hd - 3, 0]) cube([corner + 3, 3, post_h]);
-  translate([sx > 0 ? hw : -hw - 3, sy > 0 ? hd - corner : -hd - 3, 0]) cube([3, corner + 3, post_h]);
+  // Along the short edge it is full height for corner_end only. The Tab5 has
+  // its power button at one end of a short edge and Port A at the other end of
+  // the same edge, each starting a few millimetres from the corner: a longer
+  // wall holds the button down and covers the socket. All four posts are made
+  // this way, so the tablet goes in either way round. Below the tablet the
+  // wall runs on, to brace the post.
+  translate([sx > 0 ? hw : -hw - 3, sy > 0 ? hd - corner_end : -hd - 3, 0]) cube([3, corner_end + 3, post_h]);
+  translate([sx > 0 ? hw : -hw - 3, sy > 0 ? hd - corner : -hd - 3, 0]) cube([3, corner + 3, cr_t + tab_lift - end_drop]);
   // the tablet's corner rests here
   translate([sx > 0 ? hw - 10 : -hw, sy > 0 ? hd - 10 : -hd, 0]) cube([10, 10, cr_t + tab_lift]);
   // block that takes the latch screw

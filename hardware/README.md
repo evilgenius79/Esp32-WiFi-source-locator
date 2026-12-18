@@ -11,8 +11,11 @@ A separate [stand](#stand-optional) lets you put it down.
 | ![Top view](../docs/holder_top.png) | ![Exploded view](../docs/holder_exploded.png) |
 
 > **Printed and assembled once** from the files here: the antennas, tablet,
-> cradle, handle and XIAO boards all fitted. The stand was added later and has
-> not been printed yet. The model is drawn for antenna boards 50 mm wide at the
+> cradle, handle and XIAO boards all fitted. On that print the cradle's corner
+> brackets held the Tab5's power button down and covered Port A, and had to be
+> notched by hand. The cradle here has them cut back to match, but has not been
+> printed again. The stand was added later and has not been printed yet either.
+> The model is drawn for antenna boards 50 mm wide at the
 > connector end and 2 mm thick; if yours differ, change `ant_w_back` and `ant_t`
 > and re-export.
 
@@ -39,7 +42,9 @@ The Customizer panel (Window > Customizer) shows them as fields.
 | `sma_clear` | 9 | Room needed around the connector and its plug, from the board's centre line |
 | `tab_lift` | 16 | Gap behind the tablet. 16 clears the Tab5's battery pack and jumper wires on the back header. |
 | `tab_tilt` | 20 | How far the screen leans back towards you, in degrees |
-| `corner` | 16 | Length of the tablet corner brackets. Shorten it if one covers a port you need. |
+| `corner` | 16 | Length of the tablet corner brackets along the long edges |
+| `corner_end` | 4 | Their length along the short edges, beside the tablet. Short, so the power button and Port A stay clear whichever way round the Tab5 goes in. |
+| `end_drop` | 2 | Below the tablet the short-edge walls run on to brace the posts, stopping this far under it to leave room for a plug |
 | `gps_shelf`, `gps_w`, `gps_d` | on, 60, 56 | Shelf for the GPS antenna, left of the tablet |
 | `stand_r` | 95 | Radius of the stand's foot ring. Wider is steadier; 95 needs a 190 mm bed. |
 | `stand_depth` | 70 | How much of the handle goes into the stand's socket |
@@ -106,7 +111,8 @@ The latch screws cut their own thread in the plastic; do not overtighten them.
    and swing the four latches over its corners. If the battery or the cables
    only fit with the Tab5 the other way round, mount it that way and tap
    **Flip screen** on the Nodes tab: the picture turns, and the antenna
-   directions still count from straight ahead.
+   directions still count from straight ahead. Either way round, the corner
+   posts leave the power button, the USB sockets and Port A free.
 8. **GPS antenna.** Tie or tape it to the shelf.
 
 Antenna 0 points forwards, away from you, and the numbers go clockwise seen
