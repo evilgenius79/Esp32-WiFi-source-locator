@@ -8,6 +8,12 @@
 //
 // Remote (wireless) nodes talk ESP-NOW broadcast to whichever wired node the
 // Tab5 has flagged as relay; they show up as node ids 8..15.
+//
+// A wired node listens either for WiFi or for Bluetooth LE, whichever the
+// Tab5 asks for with WSL_FLAG_BLE. That was added without changing the size or
+// layout of anything, so old and new firmware still understand each other:
+// a node that knows Bluetooth says so in its status (WSL_FLAG_CAN_BLE), and
+// one that does not simply goes on listening for WiFi.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -36,11 +42,19 @@ enum : uint8_t {
   WSL_KIND_UNKNOWN = 0,
   WSL_KIND_AP      = 1,
   WSL_KIND_STA     = 2,
+  WSL_KIND_BLE     = 3,     // a Bluetooth LE device (see wsl_ble.h)
   WSL_KIND_MASK    = 0x0F,
-  WSL_KIND_HAS_SSID = 0x80,
+  WSL_KIND_HAS_SSID = 0x80, // the node knows its name: fetch it with WSL_CMD_GET_SSID
 };
 
-enum : uint8_t { WSL_FLAG_RELAY = 0x01 };
+enum : uint8_t {
+  // Orders (WslModeArgs.flags), echoed in the status.
+  WSL_FLAG_RELAY    = 0x01, // send beacons for remote nodes while tracking
+  WSL_FLAG_BLE      = 0x02, // listen for Bluetooth LE instead of WiFi; in a status: doing so
+  // Status only (WslStatusResp.flags).
+  WSL_FLAG_CAN_BLE  = 0x40, // this firmware knows the Bluetooth mode
+  WSL_FLAG_BLE_FAIL = 0x80, // asked for Bluetooth, but the radio would not start
+};
 
 enum : uint8_t { WSL_CHIP_OTHER = 0, WSL_CHIP_C3 = 1, WSL_CHIP_S3 = 2, WSL_CHIP_C6 = 3 };
 
@@ -48,7 +62,7 @@ enum : uint8_t { WSL_CHIP_OTHER = 0, WSL_CHIP_C3 = 1, WSL_CHIP_S3 = 2, WSL_CHIP_
 
 struct WslModeArgs {
   uint8_t mode;
-  uint8_t channel;    // track channel (ignored while scanning)
+  uint8_t channel;    // track channel (ignored while scanning, and for Bluetooth)
   uint8_t mac[6];     // transmitter address to track
   uint8_t flags;      // WSL_FLAG_*
   uint8_t hop_10ms;   // scan dwell per channel, in 10 ms units
@@ -66,7 +80,7 @@ struct WslStatusResp {
 struct WslTrackResp {
   uint8_t magic, cmd;
   uint8_t seq;
-  uint8_t channel;
+  uint8_t channel;    // the WiFi channel being listened on; 0 = listening for Bluetooth
   uint16_t count;     // target frames heard since the previous GET_TRACK
   int32_t sum;        // sum of their RSSI values (dBm)
   int8_t max;
@@ -77,7 +91,7 @@ struct WslTrackResp {
 struct WslDevEntry {
   uint8_t mac[6];
   int8_t rssi;
-  uint8_t channel;
+  uint8_t channel;    // WiFi channel; for WSL_KIND_BLE: address class and type (wsl_ble_info)
   uint8_t kind;       // WSL_KIND_* | WSL_KIND_HAS_SSID
   uint8_t age_s;
   uint16_t count;
@@ -94,7 +108,7 @@ struct WslSsidResp {
   uint8_t magic, cmd;
   uint8_t mac[6];
   uint8_t len;        // 0 = unknown / hidden
-  char ssid[32];
+  char ssid[32];      // network name, or a Bluetooth device's own name
   uint8_t crc;
 };
 

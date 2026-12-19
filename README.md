@@ -1,7 +1,8 @@
 # ESP32 WiFi Source Locator
 
 A handheld tool that shows which way a WiFi transmitter is, and estimates where
-it is on a map.
+it is on a map. It can listen for Bluetooth LE devices instead: trackers,
+beacons, earbuds, watches.
 
 Six Seeed XIAO ESP32 boards listen through six directional antennas arranged in
 a ring. An M5Stack Tab5 compares what they hear, draws an arrow towards the
@@ -19,6 +20,8 @@ part to see what it is.
 | ![Scan screen](docs/scan.png) | ![Hunt screen](docs/hunt.png) |
 | **Map: estimate a position** | **Map with GPS: just walk** |
 | ![Map screen](docs/map.png) | ![Map screen with GPS](docs/map_gps.png) |
+| **Bluetooth: what is nearby** | **Bluetooth: hunt a tracker** |
+| ![Scan screen in Bluetooth mode](docs/ble_scan.png) | ![Hunt screen with a Bluetooth target](docs/ble_hunt.png) |
 
 The screenshots come from the PC preview in `tab5/sim`, using simulated signals.
 
@@ -29,8 +32,10 @@ This is a new project. Please read this before you buy parts.
 | Part | State |
 | --- | --- |
 | Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit; the cradle's corner brackets had to be notched by hand to free the Tab5's power button and Port A, and the print file has since been changed to match. That changed cradle and the newer table stand have not been printed yet. |
-| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt shows a bearing to the chosen one; how accurate that bearing is has not been measured. The battery read-out and the flipped screen work on that build. **Map, GPS, the SD card log and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
-| Locating maths, 802.11 frame parser, GPS parser | Unit-tested on a PC. |
+| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt points at the chosen one. The battery read-out and the flipped screen work on that build. **Map, GPS, the SD card log and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
+| Direction finding (WiFi) | It works. First check against a source in plain sight: held about two metres from an access point in the same room and aimed at it, the arrow read straight ahead (bearing 352, 95 % confidence), with the front antenna at -19 dBm and the other five 4 to 20 dB below it. The builder's verdict after trying it: "works extremely well". That is short range and line of sight; accuracy at a distance, through walls and off to the sides has not been measured. |
+| Bluetooth LE mode, **Hide unnamed** | New, and **not yet run on hardware**. The node firmware builds for the C3, S3 and C6, the advertisement parser is unit-tested, and the screens are checked in the PC preview. |
+| Locating maths, 802.11 frame parser, Bluetooth advertisement parser, GPS parser | Unit-tested on a PC. |
 | Screens | Checked in a PC preview with simulated signals. |
 
 Bug reports and fixes are welcome, especially from first power-ups.
@@ -3859,8 +3864,15 @@ Each print file also opens as a 3D model on GitHub: see the table under
   readings are recorded as you walk; without it, or indoors, you tap the map
   where you are standing.
 
-The nodes only listen. They never join, probe or disturb the networks they
-hear. It is 2.4 GHz only: none of the XIAO C3, S3 or C6 has a 5 GHz radio.
+- **Bluetooth.** The same radios can listen for Bluetooth LE instead. Every
+  Bluetooth LE device announces itself with short "advertisements", a few times
+  a second or every couple of seconds. The nodes collect them, and Hunt and Map
+  then work on a Bluetooth device exactly as they do on a WiFi one. See
+  [Bluetooth LE](#bluetooth-le).
+
+The nodes only listen. They never join, probe or disturb the networks and
+devices they hear. It is 2.4 GHz only: none of the XIAO C3, S3 or C6 has a
+5 GHz radio.
 
 ## What you need
 
@@ -3935,8 +3947,12 @@ as the id, for example `"-DNODE_ID=0 -DSAME_SIDE_WIRING"`.
 - **Windows PowerShell:** set the flags first with
   `$env:PLATFORMIO_BUILD_FLAGS="-DNODE_ID=1"`.
 - **Checking or changing a node later:** open `pio device monitor`. Typing
-  `info` shows the node's id, I2C address and data pins. Typing `id 2` changes
-  the id, which is stored on the node.
+  `info` shows the node's id, I2C address, data pins and which radio it is
+  listening on. Typing `id 2` changes the id, which is stored on the node.
+- **Updating:** nodes and Tab5 can be updated in either order, and old and new
+  firmware work together for WiFi. Bluetooth needs both: a Tab5 that can ask
+  for it, and nodes that know it. The Nodes tab marks a node that does not as
+  *WiFi only*.
 - **Tab5 will not accept an upload:** hold its reset button for about two
   seconds until the LED blinks quickly, then try again.
 - **Tab5 mounted the other way up:** tap **Flip screen** on the Nodes tab; it
@@ -4036,6 +4052,8 @@ The firmware is young, so check these in order:
 
 1. **Scan:** wait a few seconds for the list to fill, filter by access points
    or clients, tap the device you want, then tap **Hunt** or **Map**.
+   **Hide unnamed** leaves out the networks that hide their name; it is
+   remembered. **WiFi / Bluetooth** chooses what the antennas listen for.
 2. **Hunt:** the first time, tap **Spin cal** and turn once on the spot over
    about 12 seconds, holding the unit level. This evens out differences between
    boards and antennas, and it is remembered. Then follow the arrow, watching
@@ -4070,6 +4088,53 @@ Good to know:
 - **Reflections.** Indoors, signals bounce. Trust the trend over several steps
   more than any single reading, and expect map results to be good to a few
   metres, not centimetres.
+
+### Bluetooth LE
+
+Tap **Bluetooth** on the Scan tab. The nodes restart to change radio, which
+takes about three seconds and empties the list; tap **WiFi** to go back. From
+there on it is the same routine: pick a device, then **Hunt** or **Map**. The
+spin calibration is shared, since it is the same radios and antennas.
+
+What the list shows for each device:
+
+- **Its name**, if it sends one. The nodes only listen, and many devices give
+  their name only to something that asks for it, so expect a good share
+  without one.
+- Otherwise **what its advertisement gives away**: *Apple Find My device*
+  (an AirTag, or another Apple device away from its owner), *Tile tracker*,
+  *Samsung SmartTag*, *Google Find My Device tag*, *Chipolo tracker*, iBeacon,
+  earbuds, heart-rate straps and the like, or just the maker (*Apple device*,
+  *Microsoft device*...). The **Trackers** filter keeps only the location
+  trackers.
+- **(no name)** when it says nothing we recognise. **Hide unnamed** leaves
+  these out.
+- **private** beside the address means the device swaps its address for a new
+  random one from time to time: most phones, watches and trackers do, anything
+  from every few minutes to once a day.
+
+Good to know:
+
+- **A changed address ends the hunt.** The target is followed by its address.
+  When that changes, Hunt shows "no signal" and the device turns up in the Scan
+  list as a new entry: pick it again there. Bring the unit close to the thing
+  first if you can; the strongest entry in the list is then the one you want.
+- **Slow senders.** A tracker away from its owner advertises about once every
+  two seconds, where an access point sends ten beacons a second. The arrow
+  still works, from an average of the last few advertisements, but it needs
+  several seconds to settle after you turn. Turn in steps and wait.
+- **Range** is shorter than WiFi's: Bluetooth devices transmit at a small
+  fraction of an access point's power.
+- **Remote nodes** are not used in Bluetooth mode.
+- The type labels come from published descriptions of those advertisements;
+  they have not been checked against the real devices yet.
+
+If the list stays empty, open the Nodes tab. Beside each board's name it says
+*Bluetooth* (listening), *changing* (restarting), *WiFi only* (older firmware
+on that node) or *BLE failed* (its Bluetooth radio did not start). A node's
+serial console tells more: `info` prints `radio=bluetooth`, how many
+advertisements it has heard so far and, after a failed start, the step it
+stopped at.
 
 ## Antennas
 
@@ -4200,10 +4265,10 @@ remote node send short broadcast packets on the target's channel.
 
 | Path | What |
 | --- | --- |
-| `node/` | XIAO firmware: packet sniffer, I2C slave, ESP-NOW relay and remote node |
+| `node/` | XIAO firmware: WiFi packet sniffer, Bluetooth LE scanner, I2C slave, ESP-NOW relay and remote node |
 | `tab5/` | Tab5 firmware: `main.cpp` (hardware), `app.cpp` (logic and screens) |
 | `tab5/sim/` | PC preview that renders the screens to image files |
-| `common/` | Shared code: wire protocol, 802.11 frame parser, NMEA parser, locating maths, log format |
+| `common/` | Shared code: wire protocol, 802.11 frame parser, Bluetooth advertisement parser, NMEA parser, locating maths, log format |
 | `test/` | Unit tests that run on a PC |
 | `hardware/` | The printable holder: OpenSCAD model, print files, assembly notes |
 | `hardware/viewer/`, `docs/viewer/` | Source and output of the interactive 3D viewer |

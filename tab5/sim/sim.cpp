@@ -81,6 +81,41 @@ int main(int argc, char** argv) {
   snprintf(name, sizeof(name), "%s/1_scan", out);
   shot(a, now, name);
 
+  int rc = 0;
+  {   // "Hide unnamed" drops the network that hides its name, and nothing else
+    const size_t all = a.order.size();
+    a.hideUnnamed = true;
+    now += 2000;
+    app::tick(a, now);
+    snprintf(name, sizeof(name), "%s/1b_scan_hide_unnamed", out);
+    shot(a, now, name);
+    if (a.order.size() != all - 1) {
+      printf("FAIL: hide unnamed left %zu of %zu rows\n", a.order.size(), all);
+      rc = 1;
+    }
+    {   // ...and not a network whose name a node knows but has not passed on yet
+      app::App t = a;
+      WslDevEntry e = {};
+      const uint8_t mac[6] = {0x3C, 0x71, 0xBF, 0xEE, 0xEE, 0xEE};
+      memcpy(e.mac, mac, 6);
+      e.channel = 6;
+      e.kind = WSL_KIND_AP | WSL_KIND_HAS_SSID;
+      e.rssi = -50;
+      app::mergeDevice(t, 0, e, now);
+      app::tick(t, now + 2000);
+      const size_t pending = t.order.size();
+      app::setSsid(t, mac, "Late", 4);
+      app::tick(t, now + 4000);
+      if (pending != all || t.order.size() != all) {
+        printf("FAIL: hide unnamed with a name on its way: %zu, then %zu of %zu rows\n", pending, t.order.size(), all);
+        rc = 1;
+      }
+    }
+    a.hideUnnamed = false;
+    now += 2000;
+    app::tick(a, now);
+  }
+
   tap(a, 400, 136 + 60 + 20, now);   // second row
   snprintf(name, sizeof(name), "%s/2_scan_selected", out);
   shot(a, now, name);
@@ -148,7 +183,6 @@ int main(int argc, char** argv) {
   shot(a, now, name);
 
   // GPS: walk an L-shaped path past a source, fed as real NMEA text at 5 Hz.
-  int rc = 0;
   {
     app::App b;
     uint32_t t = 1000;
@@ -234,6 +268,148 @@ int main(int argc, char** argv) {
     tap(b, 8 + 3 * 168 + 80, 30, t);   // Nodes tab shows the receiver status
     snprintf(name, sizeof(name), "%s/7_nodes_gps", out);
     shot(b, t, name);
+  }
+
+  // Bluetooth LE: six nodes switched over, a room full of advertisers, and a
+  // hunt for a tracker that advertises once every two seconds.
+  {
+    app::App c;
+    uint32_t t = 1000;
+    c.batt.known = true;
+    c.batt.percent = 62;
+    for (int i = 0; i < 6; i++) {
+      app::nodePresence(c, i, true, WSL_CHIP_C3, t);
+      c.nodes[i].caps = i == 5 ? 0 : WSL_FLAG_CAN_BLE;   // node 5: old firmware
+    }
+    app::setRadio(c, app::RADIO_BLE, t);
+    printf("toast: %s\n", c.toast);
+    WslModeArgs m;
+    app::desiredMode(c, true, m);
+    if (c.radio != app::RADIO_BLE || !(m.flags & WSL_FLAG_BLE) || (m.flags & WSL_FLAG_RELAY)) {
+      printf("FAIL: Bluetooth was not asked of the nodes\n");
+      rc = 1;
+    }
+    for (int i = 0; i < 5; i++) c.nodes[i].caps = WSL_FLAG_CAN_BLE | WSL_FLAG_BLE;
+    c.nodes[5].caps = WSL_FLAG_BLE;   // an old node just echoes the flag: must still count as WiFi only
+
+    struct Fake { const char* name; uint8_t tag, cls; int rssi; };
+    const Fake fakes[] = {
+        {"", WSL_BLE_TAG_FINDMY, WSL_BLE_ADDR_PRIVATE, -47},      {"Mi Smart Band 6", WSL_BLE_TAG_HUAMI, WSL_BLE_ADDR_STATIC, -52},
+        {"", WSL_BLE_TAG_APPLE, WSL_BLE_ADDR_PRIVATE, -55},       {"", WSL_BLE_TAG_TILE, WSL_BLE_ADDR_STATIC, -58},
+        {"", WSL_BLE_TAG_NONE, WSL_BLE_ADDR_PRIVATE, -61},        {"Garage sensor", WSL_BLE_TAG_BTHOME, WSL_BLE_ADDR_PUBLIC, -63},
+        {"", WSL_BLE_TAG_MICROSOFT, WSL_BLE_ADDR_PRIVATE, -66},   {"", WSL_BLE_TAG_SMARTTAG, WSL_BLE_ADDR_PRIVATE, -69},
+        {"", WSL_BLE_TAG_NONE, WSL_BLE_ADDR_PRIVATE, -72},        {"Flip 5 speaker", WSL_BLE_TAG_NONE, WSL_BLE_ADDR_PUBLIC, -74},
+        {"", WSL_BLE_TAG_FASTPAIR, WSL_BLE_ADDR_PRIVATE, -77},    {"", WSL_BLE_TAG_AIRPODS, WSL_BLE_ADDR_PRIVATE, -80},
+        {"", WSL_BLE_TAG_NONE, WSL_BLE_ADDR_STATIC, -84},         {"", WSL_BLE_TAG_SAMSUNG, WSL_BLE_ADDR_PRIVATE, -87},
+    };
+    int q = 0;
+    for (auto& f : fakes) {
+      WslDevEntry e = {};
+      const uint8_t top = f.cls == WSL_BLE_ADDR_PRIVATE ? 0x5B : f.cls == WSL_BLE_ADDR_STATIC ? 0xD7 : 0x48;
+      const uint8_t mac[6] = {top, (uint8_t)(q * 53 + 9), 0x6E, (uint8_t)(q * 29), (uint8_t)(q * 71 + 3), (uint8_t)(q * 17 + 0x40)};
+      memcpy(e.mac, mac, 6);
+      e.kind = WSL_KIND_BLE | (f.name[0] ? WSL_KIND_HAS_SSID : 0);
+      for (int n = 0; n < 5; n++) {
+        e.rssi = f.rssi - 3 * n;
+        e.channel = wsl_ble_info(f.cls, n == 2 ? 0 : f.tag);   // not every node has caught the telling advertisement
+        app::mergeDevice(c, n, e, t);
+      }
+      if (f.name[0]) app::setSsid(c, mac, f.name, strlen(f.name));
+      q++;
+    }
+    {   // what a node still on WiFi reports must not get into the Bluetooth list
+      WslDevEntry e = {};
+      e.mac[0] = 0x3C;
+      e.channel = 6;
+      e.kind = WSL_KIND_AP;
+      e.rssi = -30;
+      app::mergeDevice(c, 5, e, t);
+    }
+    t += 2000;
+    app::tick(c, t);
+    if (c.devs.size() != 14) {
+      printf("FAIL: Bluetooth list holds %zu devices, expected 14\n", c.devs.size());
+      rc = 1;
+    }
+    snprintf(name, sizeof(name), "%s/8_ble_scan", out);
+    shot(c, t, name);
+
+    c.hideUnnamed = true;
+    t += 2000;
+    app::tick(c, t);
+    const size_t named = c.order.size();
+    snprintf(name, sizeof(name), "%s/9_ble_hide_unnamed", out);
+    shot(c, t, name);
+    c.filter = 1;   // trackers
+    t += 2000;
+    app::tick(c, t);
+    if (named != 11 || c.order.size() != 3) {
+      printf("FAIL: Bluetooth filters show %zu named, %zu trackers (expected 11, 3)\n", named, c.order.size());
+      rc = 1;
+    }
+    c.hideUnnamed = false;
+    c.filter = 0;
+    t += 2000;
+    app::tick(c, t);
+
+    c.nodes[5].caps = WSL_FLAG_CAN_BLE | WSL_FLAG_BLE;   // the last node gets its new firmware
+    tap(c, 400, 136 + 20, t);                   // first row: the Find My device
+    snprintf(name, sizeof(name), "%s/10_ble_selected", out);
+    shot(c, t, name);
+    tap(c, 1280 - 496 + 50, 720 - 60, t);       // Hunt
+    app::desiredMode(c, false, m);
+    if (m.mode != WSL_MODE_TRACK || m.channel != 0 || !(m.flags & WSL_FLAG_BLE)) {
+      printf("FAIL: Bluetooth hunt orders are wrong (mode %u channel %u flags %u)\n", m.mode, m.channel, m.flags);
+      rc = 1;
+    }
+    // Source at 300 degrees. One advertisement every two seconds, of which each antenna misses some.
+    std::uniform_real_distribution<float> chance(0, 1);
+    for (int step = 0; step < 400; step++) {
+      t += 100;
+      for (int n = 0; n < 6; n++) {
+        const bool hit = step % 20 == n && chance(rng) < 0.8f;
+        const int v = (int)lroundf(-58 + antennaDb(wsl::angleDiff(300, c.nodes[n].angle)) + 2 * noise(rng));
+        app::feedTrack(c, n, hit ? 1 : 0, hit ? v : 0, t);
+      }
+      app::tick(c, t);
+    }
+    const float conf = sqrtf(c.bvx * c.bvx + c.bvy * c.bvy);
+    const float deg = wsl::wrap360(wsl::rad2deg(atan2f(c.bvx, c.bvy)));
+    printf("ble hunt: bearing %.0f (true 300), confidence %.2f, live %d\n", deg, conf, (int)c.headLive);
+    if (!c.headLive || fabsf(wsl::angleDiff(deg, 300)) > 15) {
+      printf("FAIL: a slow Bluetooth advertiser was not followed\n");
+      rc = 1;
+    }
+    snprintf(name, sizeof(name), "%s/11_ble_hunt", out);
+    shot(c, t, name);
+    {
+      char line[251];
+      app::logContext(c, line, sizeof(line));
+      printf("log: %s", line);
+    }
+    tap(c, 8 + 3 * 168 + 80, 30, t);            // Nodes tab
+    snprintf(name, sizeof(name), "%s/12_ble_nodes", out);
+    shot(c, t, name);
+    c.nodes[4].caps = 0;                                       // how trouble shows: old firmware...
+    c.nodes[5].caps = WSL_FLAG_CAN_BLE | WSL_FLAG_BLE_FAIL;    // ...and a Bluetooth radio that would not start
+    snprintf(name, sizeof(name), "%s/13_ble_nodes_trouble", out);
+    shot(c, t, name);
+
+    tap(c, 8 + 80, 30, t);                      // back to Scan, and back to WiFi
+    app::setRadio(c, app::RADIO_WIFI, t);
+    app::desiredMode(c, false, m);
+    if (c.hasTarget || !c.devs.empty() || (m.flags & WSL_FLAG_BLE)) {
+      printf("FAIL: going back to WiFi left Bluetooth state behind\n");
+      rc = 1;
+    }
+    // Nodes that all run old firmware: the switch must refuse.
+    for (int i = 0; i < 6; i++) c.nodes[i].caps = 0;
+    app::setRadio(c, app::RADIO_BLE, t);
+    if (c.radio != app::RADIO_WIFI) {
+      printf("FAIL: Bluetooth was switched on with no node that knows it\n");
+      rc = 1;
+    }
+    printf("toast: %s\n", c.toast);
   }
   return rc;
 }

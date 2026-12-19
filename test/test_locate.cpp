@@ -8,6 +8,7 @@
 
 #include <vector>
 
+#include "wsl_ble.h"
 #include "wsl_frame.h"
 #include "wsl_locate.h"
 #include "wsl_log.h"
@@ -113,6 +114,266 @@ static void testFilter() {
   }
   CHECK(fabsf(g.value + 50) < 1.0f, "slow transmitter settles in three frames, %.1f", g.value);
   CHECK(g.listening(t) && !wsl::RssiFilter().listening(t), "listening() needs reports");
+
+  // With a step limit (as used for Bluetooth targets) a slow sender's level is
+  // an average of its last few frames, and a gap shorter than staleMs does
+  // not throw that average away.
+  wsl::RssiFilter h;
+  t = 9000;
+  h.update(1, -70, t, 600.0f, 0.4f, 7000);
+  t += 2000;
+  h.update(1, -50, t, 600.0f, 0.4f, 7000);
+  CHECK(fabsf(h.value + 62) < 0.01f, "one frame moves the level 40 %%, %.1f", h.value);
+  t += 5000;
+  h.update(1, -50, t, 600.0f, 0.4f, 7000);
+  CHECK(fabsf(h.value + 57.2f) < 0.01f, "a 5 s gap is averaged across, %.1f", h.value);
+  CHECK(h.live(t + 6000, 7000) && !h.live(t + 6000), "the longer window keeps it live");
+  t += 8000;
+  h.update(1, -80, t, 600.0f, 0.4f, 7000);
+  CHECK(fabsf(h.value + 80) < 0.01f, "past staleMs it starts afresh, %.1f", h.value);
+  wsl::RssiFilter h3;   // three frames in one poll count as three steps
+  h3.update(1, -70, 1000, 600.0f, 0.4f, 7000);
+  h3.update(3, -150, 3000, 600.0f, 0.4f, 7000);
+  CHECK(fabsf(h3.value + 70 - 20 * (1 - 0.6f * 0.6f * 0.6f)) < 0.01f, "step limit scales with the frame count, %.2f",
+        h3.value);
+}
+
+// Six antennas, a sender heard by each once per `period` polls (when it is
+// not missed), 4 dB of scatter on every reading: RMS error of the arrow.
+static float slowSenderError(int period, float maxStep) {
+  std::mt19937 rng(7);
+  std::normal_distribution<float> noise(0, 1);
+  std::uniform_real_distribution<float> chance(0, 1);
+  double se = 0;
+  int cnt = 0;
+  for (int trial = 0; trial < 40; trial++) {
+    wsl::RssiFilter f[6];
+    float ang[6], bvx = 0, bvy = 0;
+    const float src = 20.0f + 9 * trial;
+    for (int step = 0; step < 600; step++) {
+      const uint32_t t = 1000 + step * 100;
+      float r[6];
+      bool v[6];
+      for (int n = 0; n < 6; n++) {
+        ang[n] = n * 60;
+        const bool hit = step % period == n % period && chance(rng) < 0.8f;
+        const int val = (int)lroundf(-60 + antennaGainDb(wsl::angleDiff(src, ang[n]), 15) + 4 * noise(rng));
+        f[n].update(hit ? 1 : 0, hit ? val : 0, t, 600.0f, maxStep, 7000);
+        v[n] = f[n].live(t, 7000);
+        r[n] = f[n].value;
+      }
+      const wsl::Bearing b = wsl::estimateBearing(ang, r, v, 6);
+      if (b.valid) {
+        bvx += (b.confidence * sinf(wsl::deg2rad(b.deg)) - bvx) * 0.25f;
+        bvy += (b.confidence * cosf(wsl::deg2rad(b.deg)) - bvy) * 0.25f;
+      }
+      if (step < 200) continue;
+      const float d = wsl::angleDiff(wsl::rad2deg(atan2f(bvx, bvy)), src);
+      se += d * d;
+      cnt++;
+    }
+  }
+  return (float)sqrt(se / cnt);
+}
+
+static void testSlowSender() {
+  const float raw = slowSenderError(20, 1.0f), avg = slowSenderError(20, 0.4f);
+  CHECK(avg < 0.7f * raw && avg < 13, "every 2 s: %.1f deg with the step limit, %.1f without", avg, raw);
+  const float fastRaw = slowSenderError(1, 1.0f), fastAvg = slowSenderError(1, 0.4f);
+  CHECK(fabsf(fastRaw - fastAvg) < 0.5f, "10 a second: unchanged, %.1f / %.1f", fastAvg, fastRaw);
+}
+
+// One event packet from the radio carrying the given advertising reports.
+struct TestAdv {
+  uint8_t evtType, addrType;
+  uint8_t addr[6];   // as written: most significant byte first
+  std::vector<uint8_t> data;
+  int8_t rssi;
+};
+static std::vector<uint8_t> hciAdvEvent(const std::vector<TestAdv>& reports) {
+  std::vector<uint8_t> p = {0x04, 0x3E, 0, 0x02, (uint8_t)reports.size()};
+  for (auto& r : reports) {
+    p.push_back(r.evtType);
+    p.push_back(r.addrType);
+    for (int i = 5; i >= 0; i--) p.push_back(r.addr[i]);
+    p.push_back((uint8_t)r.data.size());
+    p.insert(p.end(), r.data.begin(), r.data.end());
+    p.push_back((uint8_t)r.rssi);
+  }
+  p[2] = (uint8_t)(p.size() - 3);
+  return p;
+}
+
+// The same reports the way a Bluetooth 5 radio lays them out (LE Extended Advertising Report).
+static std::vector<uint8_t> hciExtAdvEvent(const std::vector<TestAdv>& reports) {
+  std::vector<uint8_t> p = {0x04, 0x3E, 0, 0x0D, (uint8_t)reports.size()};
+  for (auto& r : reports) {
+    p.push_back(r.evtType);
+    p.push_back(0);
+    p.push_back(r.addrType);
+    for (int i = 5; i >= 0; i--) p.push_back(r.addr[i]);
+    p.insert(p.end(), {0x01, 0x00, 0xFF, 0x7F});   // 1M PHY, no second PHY, no set id, power not given
+    p.push_back((uint8_t)r.rssi);
+    p.insert(p.end(), {0x00, 0x00, 0x00});         // not periodic; not directed...
+    p.insert(p.end(), 6, 0x00);                    // ...at nobody
+    p.push_back((uint8_t)r.data.size());
+    p.insert(p.end(), r.data.begin(), r.data.end());
+  }
+  p[2] = (uint8_t)(p.size() - 3);
+  return p;
+}
+
+static void testBle() {
+  // Addresses.
+  CHECK(wsl_ble_addr_class(0, 0x5B) == WSL_BLE_ADDR_PUBLIC, "public");
+  CHECK(wsl_ble_addr_class(1, 0xD7) == WSL_BLE_ADDR_STATIC, "random static");
+  CHECK(wsl_ble_addr_class(1, 0x5B) == WSL_BLE_ADDR_PRIVATE, "resolvable private");
+  CHECK(wsl_ble_addr_class(1, 0x1B) == WSL_BLE_ADDR_PRIVATE, "non-resolvable private");
+  CHECK(wsl_ble_addr_class(2, 0x5B) == WSL_BLE_ADDR_PUBLIC && wsl_ble_addr_class(3, 0x5B) == WSL_BLE_ADDR_STATIC,
+        "resolved identities");
+  const uint8_t info = wsl_ble_info(WSL_BLE_ADDR_PRIVATE, WSL_BLE_TAG_ESPRESSIF);
+  CHECK(wsl_ble_info_class(info) == WSL_BLE_ADDR_PRIVATE && wsl_ble_info_tag(info) == WSL_BLE_TAG_ESPRESSIF, "info byte");
+  CHECK(wsl_ble_info_tag(wsl_ble_info(0, WSL_BLE_TAG_MAX)) == WSL_BLE_TAG_MAX, "largest tag fits");
+  CHECK(wsl_ble_better_tag(0, 5) == 5 && wsl_ble_better_tag(5, 0) == 5 && wsl_ble_better_tag(32, 1) == 1, "better tag");
+  CHECK(wsl_ble_is_tracker(WSL_BLE_TAG_FINDMY) && wsl_ble_is_tracker(WSL_BLE_TAG_CHIPOLO) &&
+            !wsl_ble_is_tracker(WSL_BLE_TAG_IBEACON) && !wsl_ble_is_tracker(0), "tracker class");
+  for (int t = 1; t <= WSL_BLE_TAG_MAX; t++)
+    if (wsl_ble_tag_name((uint8_t)t)) CHECK(strlen(wsl_ble_tag_name((uint8_t)t)) <= 28, "tag %d name fits a row", t);
+  CHECK(!wsl_ble_tag_name(0) && !wsl_ble_tag_name(WSL_BLE_TAG_MAX), "no name for no tag");
+
+  // What advertisements say.
+  WslBleAdv a;
+  std::vector<uint8_t> advData;   // kept: a parsed name points into it
+  auto parse = [&](std::vector<uint8_t> d) {
+    advData = std::move(d);
+    wsl_ble_parse_adv(advData.data(), (int)advData.size(), a);
+  };
+  std::vector<uint8_t> airtag = {0x1E, 0xFF, 0x4C, 0x00, 0x12, 0x19, 0x10};
+  airtag.resize(31, 0xAB);
+  parse(airtag);
+  CHECK(a.tag == WSL_BLE_TAG_FINDMY && !a.nameLen, "Find My (away from owner): tag %u", a.tag);
+  parse({0x02, 0x01, 0x1A, 0x07, 0xFF, 0x4C, 0x00, 0x12, 0x02, 0x00, 0x01});
+  CHECK(a.tag == WSL_BLE_TAG_FINDMY, "Find My (near owner): tag %u", a.tag);
+  std::vector<uint8_t> ibeacon = {0x02, 0x01, 0x06, 0x1A, 0xFF, 0x4C, 0x00, 0x02, 0x15};
+  ibeacon.resize(30, 0x11);
+  parse(ibeacon);
+  CHECK(a.tag == WSL_BLE_TAG_IBEACON, "iBeacon: tag %u", a.tag);
+  parse({0x02, 0x01, 0x1A, 0x0A, 0xFF, 0x4C, 0x00, 0x10, 0x05, 0x01, 0x18, 0xAA, 0xBB, 0xCC});
+  CHECK(a.tag == WSL_BLE_TAG_APPLE, "Apple nearby info is just an Apple device: tag %u", a.tag);
+  parse({0x0B, 0xFF, 0x4C, 0x00, 0x10, 0x02, 0x01, 0x18, 0x07, 0x02, 0x01, 0x02});
+  CHECK(a.tag == WSL_BLE_TAG_AIRPODS, "second Apple message is read too: tag %u", a.tag);
+  parse({0x06, 0xFF, 0x4C, 0x00, 0x10, 0x30, 0x01});
+  CHECK(a.tag == WSL_BLE_TAG_APPLE, "Apple message that overruns its field: tag %u", a.tag);
+  parse({0x02, 0x01, 0x06, 0x03, 0x03, 0xED, 0xFE});
+  CHECK(a.tag == WSL_BLE_TAG_TILE, "Tile by service id: tag %u", a.tag);
+  parse({0x02, 0x01, 0x06, 0x03, 0x02, 0x5A, 0xFD, 0x05, 0x16, 0x5A, 0xFD, 0x11, 0x22});
+  CHECK(a.tag == WSL_BLE_TAG_SMARTTAG, "SmartTag: tag %u", a.tag);
+  std::vector<uint8_t> fmd = {0x02, 0x01, 0x06, 0x18, 0x16, 0xAA, 0xFE, 0x41};
+  fmd.resize(3 + 25, 0x77);
+  parse(fmd);
+  CHECK(a.tag == WSL_BLE_TAG_GOOGLE_FMD, "Google Find My Device frame: tag %u", a.tag);
+  parse({0x03, 0x03, 0xAA, 0xFE, 0x08, 0x16, 0xAA, 0xFE, 0x10, 0xEE, 0x03, 'a', 'b'});
+  CHECK(a.tag == WSL_BLE_TAG_EDDYSTONE, "Eddystone URL: tag %u", a.tag);
+  parse({0x05, 0x03, 0x0A, 0x18, 0x0D, 0x18, 0x06, 0x09, 'H', 'R', 'M', '-', '1'});
+  CHECK(a.tag == WSL_BLE_TAG_HEART_RATE && a.nameLen == 5 && a.nameComplete && !memcmp(a.name, "HRM-1", 5),
+        "heart-rate strap with a name: tag %u len %u", a.tag, a.nameLen);
+  parse({0x04, 0x08, 'M', 'i', ' ', 0x09, 0x09, 'M', 'i', ' ', 'B', 'a', 'n', 'd', '6', 0x03, 0xFF, 0x57, 0x01});
+  CHECK(a.nameLen == 8 && a.nameComplete && a.tag == WSL_BLE_TAG_HUAMI, "complete name beats shortened: len %u", a.nameLen);
+  parse({0x09, 0x09, 'M', 'i', ' ', 'B', 'a', 'n', 'd', '6', 0x04, 0x08, 'M', 'i', ' '});
+  CHECK(a.nameLen == 8 && a.nameComplete, "...in either order: len %u", a.nameLen);
+  parse({0x04, 0x08, 'J', 'B', 'L'});
+  CHECK(a.nameLen == 3 && !a.nameComplete && a.tag == 0, "shortened name alone");
+  parse({0x1E, 0xFF, 0x06, 0x00, 0x01, 0x09, 0x20, 0x02});
+  CHECK(a.tag == 0, "a field longer than the data is not read");
+  parse({0x02, 0x01, 0x06, 0x03, 0xFF, 0x06, 0x00, 0x00, 0x00, 0x09, 0x09, 'x'});
+  CHECK(a.tag == WSL_BLE_TAG_MICROSOFT && !a.nameLen, "a zero length ends the data; what came before stands");
+  parse({});
+  CHECK(a.tag == 0 && !a.nameLen, "empty advertisement");
+  parse({0x03, 0x03, 0x0F, 0x18, 0x03, 0xFF, 0x34, 0x12});
+  CHECK(a.tag == 0, "unknown service and maker");
+  std::vector<uint8_t> longName = {33, 0x09};
+  longName.resize(34, 'n');
+  parse(longName);
+  CHECK(a.nameLen == 32, "a 32-byte name is the longest taken: len %u", a.nameLen);
+  longName[0] = 34;
+  longName.resize(35, 'n');
+  parse(longName);
+  CHECK(!a.nameLen, "a name longer than 32 bytes is not taken");
+
+  // What the radio hands over.
+  const TestAdv r1 = {0, 1, {0x5B, 0x09, 0x6E, 0x00, 0x03, 0x40}, {0x02, 0x01, 0x06, 0x03, 0x03, 0xED, 0xFE}, -47};
+  const TestAdv r2 = {3, 0, {0x48, 0x12, 0x6E, 0x91, 0x66, 0x95}, {}, -90};
+  std::vector<WslBleReport> got;
+  auto collect = [&](const WslBleReport& r) { got.push_back(r); };
+  std::vector<uint8_t> p = hciAdvEvent({r1});
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 1 && got.size() == 1, "one report");
+  CHECK(got[0].rssi == -47 && got[0].addrType == 1 && got[0].dataLen == 7 && got[0].addr[5] == 0x5B &&
+            got[0].addr[0] == 0x40 && got[0].data[5] == 0xED, "its fields");
+  got.clear();
+  p = hciAdvEvent({r1, r2});
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 2 && got[1].rssi == -90 && got[1].dataLen == 0 &&
+            got[1].evtType == 3 && got[1].addr[5] == 0x48, "two reports in one event");
+  got.clear();
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size() - 1, collect) == 1, "a cut-off second report is dropped");
+  p = hciAdvEvent({r1});
+  p[4] = 3;
+  got.clear();
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 1, "a report count larger than the packet");
+  p[4] = 1;
+  p[13] = 40;
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 0, "impossible data length");
+  p = hciAdvEvent({r1});
+  p[2] = 12;   // the event says it is shorter than the buffer
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 0, "event length is respected");
+  p = hciAdvEvent({r1});
+  p[3] = 0x01;   // "connection complete"
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 0, "other LE events are ignored");
+
+  // The extended layout, which a Bluetooth 5 radio may use instead.
+  const TestAdv big = {0x13, 1, {0xD7, 0x3E, 0x6E, 0x1D, 0x4A, 0x51}, std::vector<uint8_t>(60, 0), -58};
+  const TestAdv anon = {0x10, 0xFF, {0, 0, 0, 0, 0, 0}, {0x02, 0x01, 0x06}, -70};
+  got.clear();
+  p = hciExtAdvEvent({r1, big});
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 2 && got.size() == 2, "two extended reports");
+  CHECK(got[0].rssi == -47 && got[0].addrType == 1 && got[0].dataLen == 7 && got[0].addr[5] == 0x5B &&
+            got[0].addr[0] == 0x40 && got[0].data[5] == 0xED, "an extended report's fields");
+  CHECK(got[1].rssi == -58 && got[1].dataLen == 60 && got[1].addr[5] == 0xD7 && got[1].evtType == 0x13,
+        "more data than a plain report can hold");
+  got.clear();
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size() - 1, collect) == 1, "a cut-off extended report is dropped");
+  got.clear();
+  p = hciExtAdvEvent({anon, r2});
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 1 && got[0].addr[5] == 0x48 && got[0].rssi == -90,
+        "a report without an address is skipped, the next one is not");
+  p = hciExtAdvEvent({r1});
+  p[4] = 9;
+  got.clear();
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 1, "an extended report count larger than the packet");
+  p[5 + 23] = 200;
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 0, "extended data running past the end");
+  p[1] = 0x0E;
+  CHECK(wsl_hci_adv_reports(p.data(), (int)p.size(), collect) == 0, "other events are ignored");
+  CHECK(wsl_hci_adv_reports(p.data(), 3, collect) == 0, "runt");
+
+  // Commands and their answers.
+  uint8_t cmd[12];
+  const uint8_t scanOn[2] = {0x01, 0x00};
+  CHECK(wsl_hci_cmd(cmd, WSL_HCI_LE_SCAN_ENABLE, scanOn, 2) == 6 && !memcmp(cmd, "\x01\x0C\x20\x02\x01\x00", 6),
+        "scan enable command");
+  CHECK(wsl_hci_cmd(cmd, WSL_HCI_RESET, nullptr, 0) == 4 && !memcmp(cmd, "\x01\x03\x0C\x00", 4), "reset command");
+  uint16_t op = 0;
+  uint8_t st = 0xFF;
+  const uint8_t done[7] = {0x04, 0x0E, 0x04, 0x01, 0x0C, 0x20, 0x00};
+  CHECK(wsl_hci_cmd_result(done, 7, op, st) && op == WSL_HCI_LE_SCAN_ENABLE && st == 0, "command complete");
+  const uint8_t refused[7] = {0x04, 0x0E, 0x04, 0x01, 0x0B, 0x20, 0x0C};
+  CHECK(wsl_hci_cmd_result(refused, 7, op, st) && op == WSL_HCI_LE_SCAN_PARAMS && st == 0x0C, "command refused");
+  const uint8_t status[7] = {0x04, 0x0F, 0x04, 0x01, 0x01, 0x03, 0x0C};
+  CHECK(wsl_hci_cmd_result(status, 7, op, st) && op == WSL_HCI_RESET && st == 0x01, "command status with an error");
+  const uint8_t pending[7] = {0x04, 0x0F, 0x04, 0x00, 0x01, 0x03, 0x0C};
+  CHECK(!wsl_hci_cmd_result(pending, 7, op, st), "command status 'started' is not an answer");
+  p = hciAdvEvent({r1});
+  CHECK(!wsl_hci_cmd_result(p.data(), (int)p.size(), op, st), "an advertisement is not an answer");
+  CHECK(!wsl_hci_cmd_result(done, 6, op, st), "short answer");
 }
 
 static void testMap() {
@@ -461,6 +722,8 @@ int main() {
   testBearing();
   testSpinCal();
   testFilter();
+  testSlowSender();
+  testBle();
   testMap();
   testProto();
   printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);

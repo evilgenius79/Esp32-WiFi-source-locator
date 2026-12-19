@@ -5,6 +5,9 @@
 // thing it ever transmits is small ESP-NOW broadcasts between a relay node and
 // remote nodes, and only when remote nodes are in use.
 //
+// A wired node can listen for Bluetooth LE advertisements instead, when the
+// Tab5 asks for that (see "Bluetooth LE" below). Then it transmits nothing.
+//
 // Wired build:  I2C slave on the XIAO's SDA/SCL pins (D4/D5), polled by the Tab5.
 //               Build with -DSAME_SIDE_WIRING to use D10/D8 instead (see below).
 // Remote build (-DNODE_REMOTE=1): no wires; takes its orders from, and reports
@@ -26,6 +29,16 @@
 #endif
 #ifndef NODE_REMOTE
 #define NODE_REMOTE 0
+#endif
+// The Bluetooth LE mode. Wired nodes only: a remote node needs its WiFi radio
+// to hear its orders. -DNODE_BLE=0 leaves it out.
+#ifndef NODE_BLE
+#define NODE_BLE (!NODE_REMOTE)
+#endif
+#if NODE_BLE
+#include <esp_bt.h>
+
+#include "wsl_ble.h"
 #endif
 
 // I2C pins. By default the XIAO's labelled SDA and SCL pins, D4 and D5, which
@@ -55,10 +68,10 @@ struct Device {
   bool rssiOnCh;      // level was measured on the device's own channel
   int16_t rssiQ;      // smoothed level in 1/16 dB
   int8_t bestRssi;
-  uint8_t channel;
+  uint8_t channel;    // Bluetooth devices: address class and type instead (wsl_ble_info)
   uint8_t kind;
   uint8_t ssidLen;
-  char ssid[32];
+  char ssid[32];      // network name, or a Bluetooth device's own name
   uint16_t count;
   uint32_t lastMs;
 };
@@ -68,7 +81,9 @@ static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static Preferences prefs;
 
 static uint8_t nodeId = NODE_ID;          // 0..7 (remote nodes report as 8 + nodeId)
-static volatile uint8_t curChannel = 1;
+static volatile uint8_t curChannel = 1;   // 0 while listening for Bluetooth
+static bool bleMode = false;              // this start-up listens for Bluetooth LE, not WiFi
+static bool bleFailed = false;            // ...or would, had the Bluetooth radio started
 
 // Requested configuration (written from I2C / ESP-NOW context, applied in loop()).
 static WslModeArgs wantCfg = {WSL_MODE_SCAN, 1, {0}, 0, 25};
@@ -138,6 +153,17 @@ static Device* findOrAdd(const uint8_t* mac, uint32_t now) {
   return d;
 }
 
+// One more frame from the tracked device. Call with mux held.
+static inline void trackHit(int8_t rssi, uint32_t now) {
+  if (trkCount < 0xFFFF) {
+    trkCount++;
+    trkSum += rssi;
+  }
+  if (rssi > trkMax) trkMax = rssi;
+  trkLastMs = now;
+  trkEver = true;
+}
+
 static void onSniff(void* buf, wifi_promiscuous_pkt_type_t) {
   const wifi_promiscuous_pkt_t* pkt = (const wifi_promiscuous_pkt_t*)buf;
   const int8_t rssi = pkt->rx_ctrl.rssi;
@@ -151,15 +177,7 @@ static void onSniff(void* buf, wifi_promiscuous_pkt_type_t) {
 
   const uint32_t now = millis();
   portENTER_CRITICAL(&mux);
-  if (mode == WSL_MODE_TRACK && memcmp(ta, target, 6) == 0) {
-    if (trkCount < 0xFFFF) {
-      trkCount++;
-      trkSum += rssi;
-    }
-    if (rssi > trkMax) trkMax = rssi;
-    trkLastMs = now;
-    trkEver = true;
-  }
+  if (mode == WSL_MODE_TRACK && memcmp(ta, target, 6) == 0) trackHit(rssi, now);
   Device* d = findOrAdd(ta, now);
   const bool first = d->count == 0;
   if (d->count < 0xFFFF) d->count++;
@@ -203,6 +221,124 @@ static void resetTrack() {
   portEXIT_CRITICAL(&mux);
 }
 
+// ---------------------------------------------------------------- Bluetooth LE
+//
+// The chip has one radio for WiFi and Bluetooth, and a WiFi sniffer and a
+// Bluetooth scan share it badly. So a node does one or the other, and changes
+// over by restarting: asked for Bluetooth, it leaves itself a note in its
+// settings and restarts; asked for WiFi again, it just restarts. That takes a
+// second or two, and it keeps the two apart completely: in WiFi mode the
+// Bluetooth radio is never switched on, and the other way round.
+//
+// In Bluetooth mode the node only listens (a "passive scan"), on the three
+// advertising channels in turn, and files everything it hears in the same
+// device table and target accumulators that WiFi frames go into. It talks to
+// the radio directly (see wsl_ble.h), without a Bluetooth stack on top.
+
+#if NODE_BLE
+static volatile uint16_t hciOpcode = 0;   // the command the radio answered last, and how
+static volatile uint8_t hciStatus = 0xFF;
+static volatile bool hciAnswered = false;
+static volatile uint32_t bleAdverts = 0;  // advertisements heard since start-up
+static uint8_t bleStep = 0;               // how far bleStart() got
+
+static void switchRadio(bool toBle) {
+  if (toBle) prefs.putUChar("ble", 1);   // read, and removed, by the next start-up
+  Serial.printf("restarting to listen for %s\n", toBle ? "Bluetooth LE" : "WiFi");
+  delay(20);
+  ESP.restart();
+}
+
+// Called by the Bluetooth radio's own task for every advertisement.
+static void onAdvert(const WslBleReport& r) {
+  if (r.rssi > 20) return;                              // 127: no level was measured
+  uint8_t mac[6];
+  for (int i = 0; i < 6; i++) mac[i] = r.addr[5 - i];   // the way addresses are written
+  WslBleAdv adv;
+  wsl_ble_parse_adv(r.data, r.dataLen, adv);
+  const uint8_t cls = wsl_ble_addr_class(r.addrType, mac[0]);
+
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&mux);
+  bleAdverts = bleAdverts + 1;
+  if (mode == WSL_MODE_TRACK && memcmp(mac, target, 6) == 0) trackHit(r.rssi, now);
+  Device* d = findOrAdd(mac, now);
+  const bool first = d->count == 0;
+  if (d->count < 0xFFFF) d->count++;
+  d->lastMs = now;
+  d->kind = WSL_KIND_BLE;
+  d->channel = wsl_ble_info(cls, wsl_ble_better_tag(wsl_ble_info_tag(d->channel), adv.tag));
+  d->rssiQ = first ? (int16_t)(r.rssi * 16) : (int16_t)(d->rssiQ + (r.rssi * 16 - d->rssiQ) / 4);
+  if (adv.nameLen && (adv.nameComplete || !d->ssidLen)) {
+    d->ssidLen = adv.nameLen;
+    memcpy(d->ssid, adv.name, adv.nameLen);
+  }
+  portEXIT_CRITICAL(&mux);
+}
+
+static int onHciPacket(uint8_t* data, uint16_t len) {
+  uint16_t opcode;
+  uint8_t status;
+  if (wsl_hci_cmd_result(data, len, opcode, status)) {
+    hciOpcode = opcode;
+    hciStatus = status;
+    hciAnswered = true;
+  } else {
+    wsl_hci_adv_reports(data, len, onAdvert);
+  }
+  return 0;
+}
+
+static void onHciCanSend() {}
+
+// Sends one command to the radio and waits for it to say "done".
+static bool hciCommand(uint16_t opcode, const uint8_t* params, uint8_t n) {
+  static uint8_t pkt[4 + 8];
+  if (n > 8) return false;
+  const int len = wsl_hci_cmd(pkt, opcode, params, n);
+  uint32_t t0 = millis();
+  while (!esp_vhci_host_check_send_available()) {
+    if (millis() - t0 > 500) return false;
+    delay(2);
+  }
+  hciAnswered = false;
+  esp_vhci_host_send_packet(pkt, (uint16_t)len);
+  for (t0 = millis(); millis() - t0 < 1000; delay(2))
+    if (hciAnswered && hciOpcode == opcode) return hciStatus == 0;
+  return false;
+}
+
+static bool bleStart() {
+  static const esp_vhci_host_callback_t callbacks = {onHciCanSend, onHciPacket};
+  // Which events the radio may send: the usual ones, plus "LE meta" (bit 61),
+  // the one advertisements arrive in.
+  static const uint8_t events[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x20};
+  // Passive scan; 30 ms on a channel (0x30 x 0.625 ms), listening for all of
+  // it; our own address public (never sent anyway); take every advertiser.
+  static const uint8_t scan[7] = {0x00, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00};
+  // Scan on, and report every advertisement rather than each device once:
+  // the repeats are what the signal level is averaged from.
+  static const uint8_t on[2] = {0x01, 0x00};
+
+  bleStep = 0;
+  if (!btStart()) return false;                                               // the radio itself
+  bleStep = 1;
+  if (esp_vhci_host_register_callback(&callbacks) != ESP_OK) return false;
+  bleStep = 2;
+  if (!hciCommand(WSL_HCI_RESET, nullptr, 0)) return false;
+  bleStep = 3;
+  if (!hciCommand(WSL_HCI_SET_EVENT_MASK, events, sizeof(events))) return false;
+  bleStep = 4;
+  if (!hciCommand(WSL_HCI_LE_SCAN_PARAMS, scan, sizeof(scan))) return false;
+  bleStep = 5;
+  if (!hciCommand(WSL_HCI_LE_SCAN_ENABLE, on, sizeof(on))) return false;
+  bleStep = 6;
+  return true;
+}
+#endif
+
+// ---------------------------------------------------------------- orders
+
 static void applyCfg() {
   WslModeArgs c;
   portENTER_CRITICAL(&mux);
@@ -210,8 +346,13 @@ static void applyCfg() {
   cfgDirty = false;
   portEXIT_CRITICAL(&mux);
 
+#if NODE_BLE
+  if (((c.flags & WSL_FLAG_BLE) != 0) != bleMode) switchRadio(!bleMode);   // does not come back
+#endif
+
   const bool newTarget = memcmp(target, c.mac, 6) != 0;
-  const bool changed = c.mode != mode || (c.mode == WSL_MODE_TRACK && (newTarget || c.channel != curChannel));
+  const bool newChannel = !bleMode && c.channel != curChannel;
+  const bool changed = c.mode != mode || (c.mode == WSL_MODE_TRACK && (newTarget || newChannel));
   flags = c.flags;
   hopMs = c.hop_10ms ? c.hop_10ms * 10u : 250u;
   if (!changed) return;
@@ -221,9 +362,9 @@ static void applyCfg() {
   mode = c.mode;
   portEXIT_CRITICAL(&mux);
   if (mode == WSL_MODE_TRACK) {
-    setChannel(c.channel);
+    if (!bleMode) setChannel(c.channel);
     resetTrack();
-  } else if (mode == WSL_MODE_SCAN) {
+  } else if (mode == WSL_MODE_SCAN && !bleMode) {
     setChannel(1 + (nodeId * 3) % MAX_CHANNEL);   // stagger nodes across the band
     lastHopMs = millis();
   }
@@ -321,7 +462,10 @@ static void onI2cReceive(int n) {
 #endif
       r->mode = mode;
       r->channel = curChannel;
-      r->flags = flags;
+      r->flags = flags & WSL_FLAG_RELAY;
+#if NODE_BLE
+      r->flags |= WSL_FLAG_CAN_BLE | (bleMode ? WSL_FLAG_BLE : 0) | (bleFailed ? WSL_FLAG_BLE_FAIL : 0);
+#endif
       uint8_t cnt = 0;
       for (auto& d : devices) cnt += d.used && since(now, d.lastMs) < DEV_STALE_MS;
       r->dev_count = cnt;
@@ -452,7 +596,14 @@ static void printInfo() {
 #endif
   uint8_t cnt = 0;
   for (auto& d : devices) cnt += d.used;
-  Serial.printf(" mode=%u ch=%u devices=%u\n", mode, curChannel, cnt);
+#if NODE_BLE
+  if (bleMode) {
+    Serial.printf(" radio=bluetooth mode=%u devices=%u adverts=%lu", mode, cnt, (unsigned long)bleAdverts);
+    if (bleFailed) Serial.printf(" (BLUETOOTH DID NOT START: stopped at step %u of 6)", bleStep);
+    Serial.println();
+  } else
+#endif
+    Serial.printf(" radio=wifi mode=%u ch=%u devices=%u\n", mode, curChannel, cnt);
   Serial.println("commands:  id <0-7>   info");
 }
 
@@ -486,10 +637,41 @@ static void pollSerial() {
 
 // ---------------------------------------------------------------- main
 
+static void wifiStart() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  wifi_country_t country = {"01", 1, MAX_CHANNEL, 20, WIFI_COUNTRY_POLICY_MANUAL};
+  esp_wifi_set_country(&country);
+
+  wifi_promiscuous_filter_t filt = {WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA |
+                                    WIFI_PROMIS_FILTER_MASK_CTRL};
+  esp_wifi_set_promiscuous_filter(&filt);
+  // Only the control frames that name their sender. ACK and CTS do not, and
+  // they are the most common frames on the air.
+  wifi_promiscuous_filter_t ctrl = {WIFI_PROMIS_CTRL_FILTER_MASK_BAR | WIFI_PROMIS_CTRL_FILTER_MASK_BA |
+                                    WIFI_PROMIS_CTRL_FILTER_MASK_PSPOLL | WIFI_PROMIS_CTRL_FILTER_MASK_RTS};
+  esp_wifi_set_promiscuous_ctrl_filter(&ctrl);
+  esp_wifi_set_promiscuous_rx_cb(onSniff);
+  esp_wifi_set_promiscuous(true);
+  nowInit();
+}
+
 void setup() {
   Serial.begin(115200);
   esp_log_level_set("*", ESP_LOG_NONE);   // library chatter goes to a slow serial port and stalls whoever prints it
   prefs.begin("wsl", false);
+#if NODE_BLE
+  // Bluetooth is for the one start-up that follows our own note: it is removed
+  // as it is read, so power-up, the reset button and a crash all mean WiFi.
+  if (prefs.getUChar("ble", 0)) {
+    prefs.remove("ble");
+    bleMode = true;
+    wantCfg.flags = WSL_FLAG_BLE;   // our orders so far; anything else would restart us straight back
+    curChannel = 0;
+  }
+#endif
   // An id set from the console sticks until firmware built for another id is flashed.
   if (prefs.getUChar("bid", 0xFF) != NODE_ID) {
     if (prefs.isKey("id")) prefs.remove("id");
@@ -512,24 +694,10 @@ void setup() {
   digitalWrite(WIFI_ANT_CONFIG, HIGH);
 #endif
 
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  esp_wifi_set_ps(WIFI_PS_NONE);
-  wifi_country_t country = {"01", 1, MAX_CHANNEL, 20, WIFI_COUNTRY_POLICY_MANUAL};
-  esp_wifi_set_country(&country);
-
-  wifi_promiscuous_filter_t filt = {WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA |
-                                    WIFI_PROMIS_FILTER_MASK_CTRL};
-  esp_wifi_set_promiscuous_filter(&filt);
-  // Only the control frames that name their sender. ACK and CTS do not, and
-  // they are the most common frames on the air.
-  wifi_promiscuous_filter_t ctrl = {WIFI_PROMIS_CTRL_FILTER_MASK_BAR | WIFI_PROMIS_CTRL_FILTER_MASK_BA |
-                                    WIFI_PROMIS_CTRL_FILTER_MASK_PSPOLL | WIFI_PROMIS_CTRL_FILTER_MASK_RTS};
-  esp_wifi_set_promiscuous_ctrl_filter(&ctrl);
-  esp_wifi_set_promiscuous_rx_cb(onSniff);
-  esp_wifi_set_promiscuous(true);
-  nowInit();
+  if (!bleMode) wifiStart();
+#if NODE_BLE
+  else bleFailed = !bleStart();
+#endif
 
 #if NODE_REMOTE
   wantCfg.mode = WSL_MODE_IDLE;
@@ -583,13 +751,13 @@ void loop() {
     lastJoinMs = now;
     i2cJoin();
   }
-  if (mode == WSL_MODE_SCAN && now - lastHopMs >= hopMs) {
+  if (!bleMode && mode == WSL_MODE_SCAN && now - lastHopMs >= hopMs) {
     lastHopMs = now;
     setChannel(curChannel % MAX_CHANNEL + 1);
   }
   // Relay beacons for remote nodes: only while the Tab5 asks for them and is
   // still there to ask. Otherwise a wired node never transmits.
-  if ((flags & WSL_FLAG_RELAY) && mode == WSL_MODE_TRACK && since(now, lastCmdMs) < 3000 &&
+  if (!bleMode && (flags & WSL_FLAG_RELAY) && mode == WSL_MODE_TRACK && since(now, lastCmdMs) < 3000 &&
       now - lastBeaconMs >= 250) {
     lastBeaconMs = now;
     WslNowBeacon b;

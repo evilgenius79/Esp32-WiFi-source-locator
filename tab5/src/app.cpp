@@ -16,6 +16,7 @@ using lgfx::textdatum_t;
 static constexpr uint32_t C_BG = 0x0E1116u, C_PANEL = 0x1A202Au, C_PANEL2 = 0x232B38u, C_LINE = 0x2F3A48u;
 static constexpr uint32_t C_TEXT = 0xE6EDF3u, C_DIM = 0x8B98A9u, C_ACCENT = 0x35C2FFu;
 static constexpr uint32_t C_GOOD = 0x3DDC84u, C_WARN = 0xFFB020u, C_BAD = 0xFF5A3Cu, C_BLACK = 0x000000u;
+static constexpr uint32_t C_BLE = 0xB69CFFu;
 
 static const lgfx::IFont* const F18 = &fonts::DejaVu18;
 static const lgfx::IFont* const F24 = &fonts::DejaVu24;
@@ -30,6 +31,8 @@ constexpr int CX = 350, CY = 400, CR = 262;
 enum {
   A_TAB = 0,
   A_FILTER = 10,
+  A_RADIO = 14,   // + RADIO_WIFI / RADIO_BLE
+  A_HIDE = 16,
   A_CLEAR = 20, A_HUNT, A_MAP, A_STOP, A_CAL, A_MUTE, A_CH_DN, A_CH_UP,
   A_N_DN, A_N_UP, A_AREA, A_UNDO, A_CLRPTS, A_EVEN, A_RESETCAL, A_GPS, A_REMOTES, A_FLIP,
   A_ANG_DN = 100,
@@ -99,14 +102,32 @@ static void macStr(const uint8_t* m, char* out) {
 }
 
 static const char* kindLabel(uint8_t k) {
-  return k == WSL_KIND_AP ? "AP" : k == WSL_KIND_STA ? "CLIENT" : "?";
+  return k == WSL_KIND_AP ? "AP" : k == WSL_KIND_STA ? "CLIENT" : k == WSL_KIND_BLE ? "BLE" : "?";
 }
 
 static void devName(const Dev& d, char* out, size_t n) {
+  const char* type = d.kind == WSL_KIND_BLE ? wsl_ble_tag_name(wsl_ble_info_tag(d.ble)) : nullptr;
   if (d.ssid[0]) snprintf(out, n, "%s", d.ssid);
+  else if (d.ssidMask && !type) snprintf(out, n, "...");   // it has a name: a node is about to tell us
+  else if (d.kind == WSL_KIND_BLE) snprintf(out, n, "%s", type ? type : "(no name)");
   else if (d.kind == WSL_KIND_AP) snprintf(out, n, "(hidden network)");
   else if (d.kind == WSL_KIND_STA) snprintf(out, n, (d.mac[0] & 0x02) ? "Client (private MAC)" : "Client device");
   else snprintf(out, n, "Unknown device");
+}
+
+// Nothing to tell it from the next one by: a WiFi network that hides its
+// name, or a Bluetooth device that sends neither a name nor a type we know.
+static bool unnamed(const Dev& d) {
+  if (d.ssid[0] || d.ssidMask) return false;   // named, or its name is on the way
+  if (d.kind == WSL_KIND_BLE) return !wsl_ble_tag_name(wsl_ble_info_tag(d.ble));
+  return d.kind == WSL_KIND_AP;
+}
+
+// What to expect of a Bluetooth device's address.
+static const char* bleAddrText(uint8_t info, bool brief) {
+  if (wsl_ble_info_class(info) == WSL_BLE_ADDR_PRIVATE)
+    return brief ? "address changes" : "changes its address every few minutes";
+  return brief ? "fixed address" : "keeps its address";
 }
 
 // ---------------------------------------------------------------- state
@@ -150,6 +171,7 @@ void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now) {
   if (n.present == present) return;
   n.present = present;
   n.filt.reset();
+  if (!present) n.caps = 0;
   if (node < WSL_MAX_WIRED) {
     if (present && !a.anglesCustom) evenAngles(a, false);
   } else if (present && n.mx == 0 && n.my == 0) {
@@ -159,6 +181,8 @@ void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now) {
   }
 }
 
+void notice(App& a, uint32_t now, const char* msg) { toast(a, now, msg); }
+
 void busStuck(App& a, uint32_t now) {
   for (int i = 0; i < WSL_MAX_WIRED; i++)
     if (a.nodes[i].present) nodePresence(a, i, false, 0, now);
@@ -167,6 +191,9 @@ void busStuck(App& a, uint32_t now) {
 
 void mergeDevice(App& a, int node, const WslDevEntry& e, uint32_t now) {
   if (node < 0 || node >= WSL_MAX_WIRED || e.age_s > 60) return;
+  const uint8_t kind = e.kind & WSL_KIND_MASK;
+  // A node that has not changed radio yet (or cannot) still lists the other kind.
+  if ((kind == WSL_KIND_BLE) != (a.radio == RADIO_BLE)) return;
   Dev* d = findDev(a, e.mac);
   if (!d) {
     if ((int)a.devs.size() >= MAX_DEVS) return;
@@ -176,11 +203,16 @@ void mergeDevice(App& a, int node, const WslDevEntry& e, uint32_t now) {
     for (auto& r : d->rssi) r = -128;
     for (auto& s : d->seenMs) s = 0;
   }
-  const uint8_t kind = e.kind & WSL_KIND_MASK;
-  if (kind == WSL_KIND_AP || d->kind == WSL_KIND_UNKNOWN) {
-    if (kind != WSL_KIND_UNKNOWN) d->kind = kind;
+  if (kind == WSL_KIND_BLE) {
+    d->kind = kind;
+    d->ble = wsl_ble_info(wsl_ble_info_class(e.channel),
+                          wsl_ble_better_tag(wsl_ble_info_tag(d->ble), wsl_ble_info_tag(e.channel)));
+  } else {
+    if (kind == WSL_KIND_AP || d->kind == WSL_KIND_UNKNOWN) {
+      if (kind != WSL_KIND_UNKNOWN) d->kind = kind;
+    }
+    if (e.channel && (kind == WSL_KIND_AP || !d->channel || e.rssi >= d->best - 3)) d->channel = e.channel;
   }
-  if (e.channel && (kind == WSL_KIND_AP || !d->channel || e.rssi >= d->best - 3)) d->channel = e.channel;
   if (e.kind & WSL_KIND_HAS_SSID) d->ssidMask |= 1 << node;
   d->rssi[node] = e.rssi;
   const uint32_t age = e.age_s * 1000u, sn = scanClock(a, now);
@@ -199,10 +231,20 @@ void setSsid(App& a, const uint8_t* mac, const char* ssid, int len) {
   if (a.hasTarget && memcmp(a.target, mac, 6) == 0) snprintf(a.targetName, sizeof(a.targetName), "%s", d->ssid);
 }
 
+static uint32_t heardMs(const App& a);
+
 void feedTrack(App& a, int node, uint32_t count, int32_t sum, uint32_t now) {
   if (node < 0 || node >= WSL_MAX_NODES) return;
-  a.nodes[node].filt.update(count, sum, now);
+  // Bluetooth: each advertisement moves the reading 40 % of the way at most,
+  // so a slow advertiser's level is an average of its last few.
+  a.nodes[node].filt.update(count, sum, now, 600.0f, a.targetKind == WSL_KIND_BLE ? 0.4f : 1.0f, heardMs(a));
 }
+
+// How long after its last frame a target still counts as heard. A Bluetooth
+// device advertises far less often than an access point sends beacons: a
+// tracker away from its owner, once every two seconds.
+static uint32_t heardMs(const App& a) { return a.hasTarget && a.targetKind == WSL_KIND_BLE ? 7000 : 3000; }
+static bool heard(const App& a, const Node& n, uint32_t now) { return n.filt.live(now, heardMs(a)); }
 
 static void resetTrackState(App& a) {
   for (auto& n : a.nodes) n.filt.reset();
@@ -370,7 +412,7 @@ static void solveMapNow(App& a, uint32_t now) {
     if (!a.surveyGps || a.surveyN[i] >= 3) pts[n++] = a.survey[i];   // skip spots we only brushed past
   for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES && n < 64; i++) {
     const Node& nd = a.nodes[i];
-    if (nd.present && nd.filt.live(now)) pts[n++] = {nd.mx, nd.my, nd.filt.value + nd.cal};
+    if (nd.present && heard(a, nd, now)) pts[n++] = {nd.mx, nd.my, nd.filt.value + nd.cal};
   }
   a.mapRes = wsl::solveMap(pts, n, a.vx0, a.vy0, a.vspan, a.nExp, MAP_GRID, a.heat);
   a.heatValid = a.mapRes.valid;
@@ -386,8 +428,9 @@ static void solveMapNow(App& a, uint32_t now) {
 void setTarget(App& a, const Dev& d) {
   a.hasTarget = true;
   memcpy(a.target, d.mac, 6);
-  a.targetCh = d.channel >= 1 && d.channel <= 13 ? d.channel : 1;
+  a.targetCh = d.kind == WSL_KIND_BLE ? 0 : d.channel >= 1 && d.channel <= 13 ? d.channel : 1;
   a.targetKind = d.kind;
+  a.targetBle = d.ble;
   devName(d, a.targetName, sizeof(a.targetName));
   clearSurvey(a);
   resetTrackState(a);
@@ -400,8 +443,38 @@ void desiredMode(const App& a, bool relay, WslModeArgs& out) {
   out.mode = tracking(a) ? WSL_MODE_TRACK : WSL_MODE_SCAN;
   out.channel = a.targetCh;
   memcpy(out.mac, a.target, 6);
-  out.flags = relay && a.remotes ? WSL_FLAG_RELAY : 0;
+  // Remote nodes are WiFi only: they need that radio to hear their orders.
+  if (a.radio == RADIO_BLE) out.flags = WSL_FLAG_BLE;
+  else out.flags = relay && a.remotes ? WSL_FLAG_RELAY : 0;
   out.hop_10ms = 25;
+}
+
+void setRadio(App& a, uint8_t radio, uint32_t now) {
+  if (radio == a.radio) return;
+  int wired = 0, able = 0;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    wired += a.nodes[i].present;
+    able += a.nodes[i].present && nodeCanBle(a.nodes[i]);
+  }
+  if (radio == RADIO_BLE && wired && !able) {
+    toast(a, now, "Bluetooth needs newer firmware on the sensor nodes");
+    return;
+  }
+  a.radio = radio;
+  a.devs.clear();
+  a.order.clear();
+  a.hasSel = false;
+  a.scrollY = 0;
+  a.filter = 0;
+  a.hasTarget = false;
+  resetTrackState(a);
+  if (radio == RADIO_BLE && able < wired) {
+    char msg[80];
+    snprintf(msg, sizeof(msg), "Only %d of %d nodes have firmware that knows Bluetooth", able, wired);
+    toast(a, now, msg);
+  } else {
+    toast(a, now, radio == RADIO_BLE ? "Switching the nodes to Bluetooth..." : "Switching the nodes to WiFi...");
+  }
 }
 
 int beepIntervalMs(const App& a, int* freqOut) {
@@ -436,8 +509,15 @@ static void sortDevices(App& a, uint32_t wallNow) {
   a.order.clear();
   for (size_t i = 0; i < a.devs.size(); i++) {
     const Dev& d = a.devs[i];
-    if (a.filter == 1 && d.kind != WSL_KIND_AP) continue;
-    if (a.filter == 2 && d.kind == WSL_KIND_AP) continue;
+    if (a.radio == RADIO_BLE) {
+      if (a.filter == 1 && !wsl_ble_is_tracker(wsl_ble_info_tag(d.ble))) continue;
+    } else {
+      if (a.filter == 1 && d.kind != WSL_KIND_AP) continue;
+      if (a.filter == 2 && d.kind == WSL_KIND_AP) continue;
+    }
+    // (The selected device and the target stay, so they cannot vanish from under a finger.)
+    const bool pinned = (a.hasSel && !memcmp(a.selMac, d.mac, 6)) || (a.hasTarget && !memcmp(a.target, d.mac, 6));
+    if (a.hideUnnamed && !pinned && unnamed(d)) continue;
     a.order.push_back((uint16_t)i);
   }
   std::sort(a.order.begin(), a.order.end(), [&](uint16_t x, uint16_t y) {
@@ -494,7 +574,7 @@ void tick(App& a, uint32_t now) {
   int live = 0;
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     const Node& n = a.nodes[i];
-    valid[i] = bvalid[i] = n.present && n.filt.live(now);
+    valid[i] = bvalid[i] = n.present && heard(a, n, now);
     ang[i] = n.angle;
     rssi[i] = brssi[i] = n.filt.value + n.cal;
     if (!valid[i]) continue;
@@ -624,7 +704,7 @@ void logRow(const App& a, uint32_t now, wsl::LogRow& r) {
   r.rawConf = a.bearing.confidence;
   for (int i = 0; i < WSL_MAX_WIRED && i < wsl::LOG_ANTENNAS; i++) {
     const Node& nd = a.nodes[i];
-    r.antValid[i] = nd.present && nd.filt.live(now);
+    r.antValid[i] = nd.present && heard(a, nd, now);
     r.ant[i] = nd.filt.value + nd.cal;
   }
 
@@ -656,7 +736,8 @@ static void drawTopBar(App& a, LovyanGFX& g, uint32_t now) {
   for (int i = 0; i < WSL_MAX_NODES; i++)
     if (a.nodes[i].present) (i < WSL_MAX_WIRED ? wired : remote)++;
   char buf[96];
-  if (tracking(a)) snprintf(buf, sizeof(buf), "Tracking on ch %u", a.targetCh);
+  if (a.radio == RADIO_BLE) snprintf(buf, sizeof(buf), tracking(a) ? "Tracking Bluetooth LE" : "Scanning Bluetooth LE");
+  else if (tracking(a)) snprintf(buf, sizeof(buf), "Tracking on ch %u", a.targetCh);
   else snprintf(buf, sizeof(buf), "Scanning ch 1-13");
   txt(g, buf, SCREEN_W - 16, 20, F18, tracking(a) ? C_GOOD : C_DIM, textdatum_t::middle_right);
   if (a.batt.known) {
@@ -700,8 +781,16 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
   a.scrollY = std::min(std::max(a.scrollY, 0), maxScroll);
 
   if (!rows) {
-    if (!anyWired(a)) drawNoNodes(g, 330);
-    else txt(g, "Listening...", SCREEN_W / 2, 360, F40, C_DIM, textdatum_t::middle_center);
+    if (!anyWired(a)) {
+      drawNoNodes(g, 330);
+    } else if (!a.devs.empty()) {   // heard, but filtered out
+      txt(g, "Nothing to show", SCREEN_W / 2, 340, F40, C_DIM, textdatum_t::middle_center);
+      txtf(g, SCREEN_W / 2, 400, F24, C_DIM, textdatum_t::middle_center, "%d device%s left out by the filters above",
+           (int)a.devs.size(), a.devs.size() == 1 ? " is" : "s are");
+    } else {
+      txt(g, a.radio == RADIO_BLE ? "Listening for Bluetooth..." : "Listening...", SCREEN_W / 2, 360, F40, C_DIM,
+          textdatum_t::middle_center);
+    }
   }
 
   a.rowMacs.clear();
@@ -716,7 +805,8 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
     else if (i & 1) g.fillRect(0, y, SCREEN_W, ROW_H - 2, 0x12161Du);
     const int my = y + ROW_H / 2 - 1;
 
-    const uint32_t kc = d.kind == WSL_KIND_AP ? C_ACCENT : d.kind == WSL_KIND_STA ? C_GOOD : C_DIM;
+    const bool ble = d.kind == WSL_KIND_BLE;
+    const uint32_t kc = ble ? C_BLE : d.kind == WSL_KIND_AP ? C_ACCENT : d.kind == WSL_KIND_STA ? C_GOOD : C_DIM;
     g.drawRoundRect(16, y + 12, 96, ROW_H - 26, 8, kc);
     txt(g, kindLabel(d.kind), 64, my, F18, kc, textdatum_t::middle_center);
 
@@ -727,7 +817,12 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
     txt(g, name, 132, my, F24, stale ? C_DIM : C_TEXT, textdatum_t::middle_left);
     g.setClipRect(0, LIST_Y, SCREEN_W, listBottom - LIST_Y);
     txt(g, mac, 616, my, F18, C_DIM, textdatum_t::middle_left);
-    if (d.channel) txtf(g, 878, my, F18, C_DIM, textdatum_t::middle_right, "ch %u", d.channel);
+    if (ble) {
+      if (wsl_ble_info_class(d.ble) == WSL_BLE_ADDR_PRIVATE)
+        txt(g, "private", 884, my, F18, C_DIM, textdatum_t::middle_right);
+    } else if (d.channel) {
+      txtf(g, 878, my, F18, C_DIM, textdatum_t::middle_right, "ch %u", d.channel);
+    }
 
     g.fillRoundRect(904, y + 22, 260, 14, 7, C_PANEL2);
     if (!stale) {
@@ -751,20 +846,34 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
     g.fillRoundRect(SCREEN_W - 6, LIST_Y + (trackH - barH) * a.scrollY / maxScroll, 4, barH, 2, C_DIM);
   }
 
-  // Filter row.
-  static const char* const FILTERS[3] = {"All", "Access points", "Clients"};
-  static const int FW[3] = {100, 220, 150};
+  // Filter row: which radio, which kind of device, and whether to bother with
+  // the ones that have no name. Each pill is as wide as its label needs.
+  g.setFont(F24);
   int x = 16;
-  for (int i = 0; i < 3; i++) {
-    const bool on = a.filter == i;
-    g.fillRoundRect(x, TOP_H + 12, FW[i], 48, 24, on ? C_TEXT : C_PANEL2);
-    txt(g, FILTERS[i], x + FW[i] / 2, TOP_H + 36, F24, on ? C_BLACK : C_TEXT, textdatum_t::middle_center);
-    hit(a, x, TOP_H + 4, FW[i], 64, A_FILTER + i);
-    x += FW[i] + 12;
+  auto pill = [&](const char* label, bool on, int id, uint32_t onColor) {
+    const int w = g.textWidth(label) + 36;
+    g.fillRoundRect(x, TOP_H + 12, w, 48, 24, on ? onColor : C_PANEL2);
+    txt(g, label, x + w / 2, TOP_H + 36, F24, on ? C_BLACK : C_TEXT, textdatum_t::middle_center);
+    hit(a, x, TOP_H + 4, w, 64, id);
+    x += w;
+  };
+  const bool bt = a.radio == RADIO_BLE;
+  pill("WiFi", !bt, A_RADIO + (int)RADIO_WIFI, C_ACCENT);
+  x += 4;
+  pill("Bluetooth", bt, A_RADIO + (int)RADIO_BLE, C_BLE);
+  x += 22;
+  static const char* const WIFI_FILTERS[3] = {"All", "Access points", "Clients"};
+  static const char* const BLE_FILTERS[2] = {"All", "Trackers"};
+  for (int i = 0; i < (bt ? 2 : 3); i++) {
+    pill(bt ? BLE_FILTERS[i] : WIFI_FILTERS[i], a.filter == i, A_FILTER + i, C_TEXT);
+    x += 8;
   }
-  txtf(g, x + 12, TOP_H + 36, F18, C_DIM, textdatum_t::middle_left, "%d device%s  -  tap one to select", rows,
-       rows == 1 ? "" : "s");
-  button(a, g, SCREEN_W - 156, TOP_H + 12, 140, 48, "Clear", A_CLEAR);
+  x += 14;
+  pill("Hide unnamed", a.hideUnnamed, A_HIDE, C_WARN);
+  const int total = (int)a.devs.size();
+  if (rows != total) txtf(g, x + 16, TOP_H + 36, F18, C_DIM, textdatum_t::middle_left, "%d of %d", rows, total);
+  else txtf(g, x + 16, TOP_H + 36, F18, C_DIM, textdatum_t::middle_left, "%d device%s", rows, rows == 1 ? "" : "s");
+  button(a, g, SCREEN_W - 126, TOP_H + 12, 110, 48, "Clear", A_CLEAR);
 
   if (a.hasSel) {
     const Dev* d = findDev(a, a.selMac);
@@ -777,8 +886,14 @@ static void drawScan(App& a, LovyanGFX& g, uint32_t now) {
       g.setClipRect(0, listBottom, 760, FOOT_H);
       txt(g, name, 24, listBottom + 30, F24, C_TEXT, textdatum_t::middle_left);
       g.clearClipRect();
-      txtf(g, 24, listBottom + 66, F18, C_DIM, textdatum_t::middle_left, "%s   %s   channel %u", mac,
-           kindLabel(d->kind), d->channel);
+      if (d->kind == WSL_KIND_BLE) {
+        const char* type = d->ssid[0] ? wsl_ble_tag_name(wsl_ble_info_tag(d->ble)) : nullptr;   // not already the name
+        txtf(g, 24, listBottom + 66, F18, C_DIM, textdatum_t::middle_left, "%s   %s%s%s", mac, type ? type : "",
+             type ? "   " : "", bleAddrText(d->ble, false));
+      } else {
+        txtf(g, 24, listBottom + 66, F18, C_DIM, textdatum_t::middle_left, "%s   %s   channel %u", mac,
+             kindLabel(d->kind), d->channel);
+      }
     }
     button(a, g, SCREEN_W - 496, listBottom + 16, 232, 64, "Hunt", A_HUNT, true);
     button(a, g, SCREEN_W - 248, listBottom + 16, 232, 64, "Map", A_MAP, true);
@@ -792,8 +907,11 @@ static void drawTargetHeader(App& a, LovyanGFX& g, int x, int y, int w) {
   g.setClipRect(x, y, w, 80);
   txt(g, a.targetName, x, y, F24, C_TEXT);
   g.clearClipRect();
-  txtf(g, x, y + 36, F18, C_DIM, textdatum_t::top_left, "%s   %s   channel %u", mac, kindLabel(a.targetKind),
-       a.targetCh);
+  if (a.targetKind == WSL_KIND_BLE)
+    txtf(g, x, y + 36, F18, C_DIM, textdatum_t::top_left, "%s   Bluetooth LE   %s", mac, bleAddrText(a.targetBle, true));
+  else
+    txtf(g, x, y + 36, F18, C_DIM, textdatum_t::top_left, "%s   %s   channel %u", mac, kindLabel(a.targetKind),
+         a.targetCh);
 }
 
 static void drawNoTarget(LovyanGFX& g) {
@@ -829,7 +947,7 @@ static void drawHunt(App& a, LovyanGFX& g, uint32_t now) {
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     const Node& n = a.nodes[i];
     if (!n.present) continue;
-    const bool live = n.filt.live(now);
+    const bool live = heard(a, n, now);
     const float l = live ? level(n.filt.value + n.cal) : 0;
     const int r1 = 64 + (int)((CR - 70) * std::max(l, 0.04f));
     const float a0 = n.angle - 90 - half, a1 = n.angle - 90 + half;
@@ -873,7 +991,11 @@ static void drawHunt(App& a, LovyanGFX& g, uint32_t now) {
     g.fillRoundRect(px, 246, std::max(28, (int)(pw * l)), 28, 14, heatColor(l));
   } else {
     txt(g, "no signal", px, 164, F40, C_DIM);
-    txt(g, "Target is quiet or on another channel", px, 216, F18, C_DIM);
+    txt(g,
+        a.targetKind != WSL_KIND_BLE ? "Target is quiet or on another channel"
+        : wsl_ble_info_class(a.targetBle) == WSL_BLE_ADDR_PRIVATE ? "Target is quiet, gone, or has changed its address"
+                                                                 : "Target is quiet or out of range",
+        px, 216, F18, C_DIM);
     g.fillRoundRect(px, 246, pw, 28, 14, C_PANEL2);
   }
 
@@ -917,7 +1039,7 @@ static void drawHunt(App& a, LovyanGFX& g, uint32_t now) {
     const Node& n = a.nodes[i];
     if (!n.present) continue;
     const int x = px + (col % 4) * (pw / 4), y = 458 + (col / 4) * 30;
-    if (n.filt.live(now))
+    if (heard(a, n, now))
       txtf(g, x, y, F18, C_TEXT, textdatum_t::top_left, "#%d  %d dBm", i, (int)lroundf(n.filt.value + n.cal));
     else
       txtf(g, x, y, F18, C_DIM, textdatum_t::top_left, "#%d  --", i);
@@ -926,9 +1048,14 @@ static void drawHunt(App& a, LovyanGFX& g, uint32_t now) {
 
   // controls
   const int bw = (pw - 2 * 12) / 3;
-  button(a, g, px, 540, 84, 64, "-", A_CH_DN);
-  txtf(g, px + 84 + (pw - 168) / 2, 572, F24, C_TEXT, textdatum_t::middle_center, "Channel %u", a.targetCh);
-  button(a, g, px + pw - 84, 540, 84, 64, "+", A_CH_UP);
+  if (a.targetKind == WSL_KIND_BLE) {   // nothing to tune: advertisements go out on all three channels
+    txt(g, "Bluetooth LE: listening on all three advertising channels", px + pw / 2, 572, F18, C_DIM,
+        textdatum_t::middle_center);
+  } else {
+    button(a, g, px, 540, 84, 64, "-", A_CH_DN);
+    txtf(g, px + 84 + (pw - 168) / 2, 572, F24, C_TEXT, textdatum_t::middle_center, "Channel %u", a.targetCh);
+    button(a, g, px + pw - 84, 540, 84, 64, "+", A_CH_UP);
+  }
   if (a.calRunning) {
     const float t = clamp01((now - a.calStartMs) / (float)CAL_MS);
     g.fillRoundRect(px, 632, bw, 64, 10, C_PANEL2);
@@ -997,7 +1124,7 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
   for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++) {
     const Node& n = a.nodes[i];
     if (!n.present) continue;
-    const bool live = n.filt.live(now);
+    const bool live = heard(a, n, now);
     const int x = mapSX(a, n.mx), y = mapSY(a, n.my);
     g.fillCircle(x, y, 24, C_BG);
     g.drawCircle(x, y, 24, live ? heatColor(level(n.filt.value + n.cal)) : C_DIM);
@@ -1053,7 +1180,7 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
   txt(g, "Estimated source", px2, 150, F18, C_DIM);
   int used = 0;
   for (size_t i = 0; i < a.survey.size(); i++) used += !gps || a.surveyN[i] >= 3;
-  for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++) used += a.nodes[i].present && a.nodes[i].filt.live(now);
+  for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++) used += a.nodes[i].present && heard(a, a.nodes[i], now);
   if (a.mapRes.valid) {
     if (!gps) {
       txtf(g, px2, 174, F40, C_TEXT, textdatum_t::top_left, "%.1f, %.1f m", a.mapRes.x, a.mapRes.y);
@@ -1093,7 +1220,7 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
     const Node& n = a.nodes[i];
     if (!n.present) continue;
     const int x = px + (col % 4) * (pw / 4), y = 376 + (col / 4) * 30;
-    if (n.filt.live(now))
+    if (heard(a, n, now))
       txtf(g, x, y, F18, C_TEXT, textdatum_t::top_left, "R%d  %d dBm", i - WSL_MAX_WIRED,
            (int)lroundf(n.filt.value + n.cal));
     else
@@ -1182,7 +1309,7 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
   static const char* const CHIP[4] = {"ESP32", "XIAO C3", "XIAO S3", "XIAO C6"};
   const int y0 = 84;
   txt(g, "Node", 24, y0, F18, C_DIM);
-  txt(g, "Board", 150, y0, F18, C_DIM);
+  txt(g, "Board", 104, y0, F18, C_DIM);
   txt(g, "Signal", 330, y0, F18, C_DIM);
   txt(g, "Frames/s", 480, y0, F18, C_DIM);
   txt(g, "Cal", 630, y0, F18, C_DIM);
@@ -1196,10 +1323,19 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
     if (row & 1) g.fillRect(0, y, SCREEN_W, 58, 0x12161Du);
     const bool wired = i < WSL_MAX_WIRED;
     txtf(g, 24, my, F24, C_TEXT, textdatum_t::middle_left, wired ? "#%d" : "R%d", wired ? i : i - WSL_MAX_WIRED);
-    txt(g, wired ? CHIP[n.chip & 3] : "remote", 150, my, F24, C_TEXT, textdatum_t::middle_left);
-    if (n.filt.live(now)) {
+    const char* board = wired ? CHIP[n.chip & 3] : "remote";
+    txt(g, board, 104, my, F24, C_TEXT, textdatum_t::middle_left);
+    if (wired) {   // what it is listening for, when that is not plain WiFi
+      const int tx = 104 + g.textWidth(board) + 12;
+      if (n.caps & WSL_FLAG_BLE_FAIL) txt(g, "BLE failed", tx, my + 2, F18, C_BAD, textdatum_t::middle_left);
+      else if (nodeInBle(n)) txt(g, "Bluetooth", tx, my + 2, F18, C_BLE, textdatum_t::middle_left);
+      else if (a.radio == RADIO_BLE)
+        txt(g, nodeCanBle(n) ? "changing" : "WiFi only", tx, my + 2, F18, nodeCanBle(n) ? C_DIM : C_WARN,
+            textdatum_t::middle_left);
+    }
+    if (heard(a, n, now)) {
       txtf(g, 330, my, F24, C_TEXT, textdatum_t::middle_left, "%d dBm", (int)lroundf(n.filt.value + n.cal));
-      txtf(g, 480, my, F24, C_TEXT, textdatum_t::middle_left, "%.0f", n.filt.rate);
+      txtf(g, 480, my, F24, C_TEXT, textdatum_t::middle_left, n.filt.rate < 9.95f ? "%.1f" : "%.0f", n.filt.rate);
     } else {
       txt(g, tracking(a) ? "--" : "scanning", 330, my, F24, C_DIM, textdatum_t::middle_left);
     }
@@ -1285,6 +1421,18 @@ static void act(App& a, int id, uint32_t now) {
     sortDevices(a, now);
     return;
   }
+  if (id == A_RADIO + (int)RADIO_WIFI || id == A_RADIO + (int)RADIO_BLE) {
+    setRadio(a, (uint8_t)(id - A_RADIO), now);
+    return;
+  }
+  if (id == A_HIDE) {
+    a.hideUnnamed = !a.hideUnnamed;
+    a.prefsDirty = true;
+    a.scrollY = 0;
+    a.lastSortMs = 0;
+    sortDevices(a, now);
+    return;
+  }
   switch (id) {
     case A_CLEAR:
       a.devs.clear();
@@ -1321,6 +1469,7 @@ static void act(App& a, int id, uint32_t now) {
       break;
     case A_CH_DN:
     case A_CH_UP:
+      if (a.targetKind == WSL_KIND_BLE) break;
       a.targetCh = id == A_CH_UP ? a.targetCh % 13 + 1 : (a.targetCh + 11) % 13 + 1;
       resetTrackState(a);
       break;

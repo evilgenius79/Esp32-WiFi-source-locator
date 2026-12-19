@@ -34,7 +34,13 @@ struct RssiFilter {
 
   void reset() { *this = RssiFilter(); }
 
-  void update(uint32_t count, int32_t sum, uint32_t nowMs, float tauMs = 600.0f) {
+  // maxStep below 1 limits how far one frame may move the value. That is for
+  // senders too slow for the time constant to average anything - a Bluetooth
+  // tracker advertising every two seconds - whose every reading would
+  // otherwise simply replace the one before, noise and all. staleMs: after
+  // that long without a frame the old value is dropped, not averaged with.
+  void update(uint32_t count, int32_t sum, uint32_t nowMs, float tauMs = 600.0f, float maxStep = 1.0f,
+              uint32_t staleMs = 3000) {
     const float dt = primed || lastUpdateMs ? (float)(nowMs - lastUpdateMs) : 100.0f;
     lastUpdateMs = nowMs;
     if (!firstUpdateMs) firstUpdateMs = nowMs | 1;
@@ -44,14 +50,15 @@ struct RssiFilter {
     }
     if (!count) return;
     const float mean = (float)sum / (float)count;
-    if (!primed || nowMs - lastFrameMs > 3000) {
+    if (!primed || nowMs - lastFrameMs > staleMs) {
       value = mean;
       primed = true;
     } else {
       // Weighted by the time since the previous frame, not the previous poll,
       // so a transmitter heard once a second settles as fast as a busy one.
       const float a = 1.0f - expf(-(float)(nowMs - lastFrameMs) / tauMs);
-      value += (mean - value) * a;
+      const float cap = 1.0f - powf(1.0f - maxStep, (float)count);
+      value += (mean - value) * fminf(a, cap);
     }
     lastFrameMs = nowMs;
   }

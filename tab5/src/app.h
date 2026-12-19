@@ -9,6 +9,7 @@
 #include <array>
 #include <vector>
 
+#include "wsl_ble.h"
 #include "wsl_locate.h"
 #include "wsl_log.h"
 #include "wsl_nmea.h"
@@ -24,10 +25,12 @@ constexpr int MAX_SURVEY = 56;       // + 8 remote nodes = the solver's 64-point
 constexpr uint32_t CAL_MS = 12000;
 
 enum Screen : uint8_t { SCR_SCAN, SCR_HUNT, SCR_MAP, SCR_NODES };
+enum Radio : uint8_t { RADIO_WIFI, RADIO_BLE };   // what the nodes listen for
 
 struct Node {
   bool present = false;
   uint8_t chip = 0;
+  uint8_t caps = 0;    // WSL_FLAG_* from its last status: knows Bluetooth? listening for it?
   uint8_t fails = 0;
   uint32_t errors = 0;
   uint32_t lastOkMs = 0;
@@ -42,6 +45,7 @@ struct Dev {
   uint8_t mac[6];
   uint8_t kind = 0;
   uint8_t channel = 0;
+  uint8_t ble = 0;        // Bluetooth devices: address class and type (wsl_ble_info)
   uint8_t ssidMask = 0;   // which wired nodes know this AP's name
   char ssid[33] = {0};
   int8_t rssi[WSL_MAX_WIRED];
@@ -100,9 +104,11 @@ struct App {
   bool flip = false;       // screen turned 180 degrees, for a Tab5 mounted the other way up
 
   // Scan
+  uint8_t radio = RADIO_WIFI;    // WiFi or Bluetooth LE: the list, and any target, belong to this one
   std::vector<Dev> devs;
   std::vector<uint16_t> order;   // indices into devs, filtered and sorted for display
-  int filter = 0;                // 0 all, 1 access points, 2 clients
+  int filter = 0;                // WiFi: 0 all, 1 access points, 2 clients. Bluetooth: 0 all, 1 trackers
+  bool hideUnnamed = false;      // leave out networks that hide their name / Bluetooth devices that say nothing
   int scrollY = 0;
   bool hasSel = false;
   uint8_t selMac[6] = {0};
@@ -113,8 +119,9 @@ struct App {
   // Target
   bool hasTarget = false;
   uint8_t target[6] = {0};
-  uint8_t targetCh = 1;
+  uint8_t targetCh = 1;          // 0 for a Bluetooth target
   uint8_t targetKind = 0;
+  uint8_t targetBle = 0;
   char targetName[33] = {0};
 
   // Hunt
@@ -181,6 +188,7 @@ struct App {
 
 // --- data in
 void busStuck(App& a, uint32_t now);   // the node bus is jammed (a line held low)
+void notice(App& a, uint32_t now, const char* msg);   // a line of text shown for a moment
 void mergeDevice(App& a, int node, const WslDevEntry& e, uint32_t now);
 void setSsid(App& a, const uint8_t* mac, const char* ssid, int len);
 void feedTrack(App& a, int node, uint32_t count, int32_t sum, uint32_t now);
@@ -195,6 +203,9 @@ bool tracking(const App& a);                       // nodes should lock onto the
 bool gpsMode(const App& a);                        // map readings come from GPS
 void desiredMode(const App& a, bool relay, WslModeArgs& out);
 void setTarget(App& a, const Dev& d);
+void setRadio(App& a, uint8_t radio, uint32_t now);   // clears the list and the target
+inline bool nodeCanBle(const Node& n) { return n.caps & WSL_FLAG_CAN_BLE; }
+inline bool nodeInBle(const Node& n) { return nodeCanBle(n) && (n.caps & WSL_FLAG_BLE); }
 int beepIntervalMs(const App& a, int* freqOut);    // 0 = silent
 
 // --- SD card log (see wsl_log.h): what is being hunted and how the antennas

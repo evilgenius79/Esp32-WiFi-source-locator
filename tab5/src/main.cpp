@@ -217,8 +217,22 @@ static int relayNode() {
 
 static WslModeArgs sentMode;   // what the nodes were last told (relay flag aside)
 
-static void sendModeAll() {
+// Changing between WiFi and Bluetooth makes the nodes restart (see the node
+// firmware), which they do in turn, 0.3 s apart. Until the last one is back
+// the bus is left alone, so nobody is counted as missing or faulty meanwhile.
+static uint32_t radioHoldUntil = 0;
+
+static void holdForRadioChange(uint32_t now) {
+  int top = -1;
+  for (int i = 0; i < WSL_MAX_WIRED; i++)
+    if (A.nodes[i].present) top = i;
+  if (top >= 0) radioHoldUntil = (now + 1300 + 300 * top) | 1;
+}
+
+static void sendModeAll(uint32_t now) {
+  const uint8_t before = sentMode.flags;
   app::desiredMode(A, false, sentMode);
+  if ((before ^ sentMode.flags) & WSL_FLAG_BLE) holdForRadioChange(now);
   const int relay = relayNode();
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     if (!A.nodes[i].present) continue;
@@ -254,6 +268,7 @@ static void discover(uint32_t now) {
     Wire.write(0xFF);
     Wire.endTransmission(true);
   }
+  bool changing = false;
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     app::Node& n = A.nodes[i];
     if (!n.present && busProbe(WSL_I2C_BASE + i) != 0) continue;   // nobody at this address
@@ -262,24 +277,41 @@ static void discover(uint32_t now) {
     if (busGet(i, cmd, 1, st) && st.proto == WSL_PROTO_VERSION) {
       n.fails = 0;
       app::nodePresence(A, i, true, st.chip, now);
+      n.caps = st.flags;
+      // On the wrong radio (the Tab5 restarted, say): it changes over as soon as it has its orders.
+      if (app::nodeCanBle(n) && app::nodeInBle(n) != (A.radio == app::RADIO_BLE)) changing = true;
     } else if (n.present && ++n.fails >= 3) {
       app::nodePresence(A, i, false, 0, now);
     }
   }
-  sendModeAll();
+  sendModeAll(now);
+  // Wait for them, but not for ever: a node that cannot make the change (it
+  // restarts each time it is asked) must not keep the bus from all the others.
+  static uint8_t changeRounds = 0;
+  if (!changing) {
+    changeRounds = 0;
+  } else if (changeRounds < 3) {
+    changeRounds++;
+    holdForRadioChange(now);
+  } else if (changeRounds == 3) {
+    changeRounds = 4;
+    app::notice(A, now, "A node is not changing radio: see the Nodes tab");
+  }
 }
 
 static void pollTrack(uint32_t now) {
   const uint8_t cmd[1] = {WSL_CMD_GET_TRACK};
   for (int i = 0; i < WSL_MAX_WIRED; i++) {
     if (!A.nodes[i].present) continue;
+    // A node whose Bluetooth radio did not start hears nothing: that is not a reading of "no signal".
+    if (A.radio == app::RADIO_BLE && (A.nodes[i].caps & WSL_FLAG_BLE_FAIL)) continue;
     WslTrackResp r;
     if (!busGet(i, cmd, 1, r) || r.seq == A.nodes[i].lastSeq) continue;   // seq repeats = stale reply
     A.nodes[i].lastSeq = r.seq;
     if (r.channel == A.targetCh) app::feedTrack(A, i, r.count, r.sum, now);
   }
   const int relay = relayNode();
-  if (relay < 0 || !A.remotes) return;
+  if (relay < 0 || !A.remotes || A.radio == app::RADIO_BLE) return;   // remote nodes are WiFi only
   const uint8_t rc[1] = {WSL_CMD_GET_REMOTE};
   WslRemoteResp rr;
   if (!busGet(relay, rc, 1, rr)) return;
@@ -787,7 +819,7 @@ struct Saved {
   uint32_t magic;
   float cal[WSL_MAX_NODES], angle[WSL_MAX_NODES], mx[WSL_MAX_NODES], my[WSL_MAX_NODES];
   float nExp, mapSize;
-  uint8_t mute, anglesCustom, useGps, originSet, ringN, remotes, flip, spare;
+  uint8_t mute, anglesCustom, useGps, originSet, ringN, remotes, flip, hideUnnamed;
   double lat0, lon0;
 };
 static constexpr uint32_t SAVED_MAGIC = 0x57534C33;   // "WSL3"
@@ -810,6 +842,7 @@ static void loadPrefs() {
   A.ringN = s.ringN <= WSL_MAX_WIRED ? s.ringN : 0;
   A.remotes = s.remotes;
   A.flip = (s.flip != 0) != (SCREEN_FLIP != 0);   // stored as "not this build's default"
+  A.hideUnnamed = s.hideUnnamed == 1;             // (this byte was a spare 0 before)
   A.lat0 = s.lat0;
   A.lon0 = s.lon0;
 }
@@ -832,6 +865,7 @@ static void savePrefs() {
   s.ringN = A.ringN;
   s.remotes = A.remotes;
   s.flip = A.flip != (SCREEN_FLIP != 0);
+  s.hideUnnamed = A.hideUnnamed;
   s.lat0 = A.lat0;
   s.lon0 = A.lon0;
   prefs.putBytes("cfg", &s, sizeof(s));
@@ -882,7 +916,8 @@ void loop() {
   const uint32_t bus0 = micros();
   const bool trk = app::tracking(A);
   if (busStuck && now - busStuckAt >= 2000) busStuck = false;
-  const bool busOk = !busStuck;
+  if (radioHoldUntil && (int32_t)(now - radioHoldUntil) >= 0) radioHoldUntil = 0;
+  const bool busOk = !busStuck && !radioHoldUntil;
   if (!busOk) {
     // wait it out
   } else if (now - lastDiscover >= 1000 || lastDiscover == 0) {
@@ -891,10 +926,10 @@ void loop() {
   } else {   // target, channel or mode changed: tell the nodes right away
     WslModeArgs want;
     app::desiredMode(A, false, want);
-    if (memcmp(&want, &sentMode, sizeof(want)) != 0) sendModeAll();
+    if (memcmp(&want, &sentMode, sizeof(want)) != 0) sendModeAll(now);
   }
 
-  if (busOk && now - lastPoll >= (trk ? 100u : 120u)) {
+  if (busOk && !radioHoldUntil && now - lastPoll >= (trk ? 100u : 120u)) {   // (the hold may have just begun)
     lastPoll = now;
     if (trk) pollTrack(now);
     else pollScan(now);
