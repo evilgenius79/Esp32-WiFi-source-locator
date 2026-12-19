@@ -265,6 +265,7 @@ static void clearSurvey(App& a) {
   a.binRadius = 1.5f;
   a.spanBoost = 0;
   a.mapRes = wsl::MapResult();
+  a.mapFlat = a.mapFar = false;
   a.heatValid = false;
   a.lastMapMs = 0;
 }
@@ -416,14 +417,34 @@ static void solveMapNow(App& a, uint32_t now) {
   }
   a.mapRes = wsl::solveMap(pts, n, a.vx0, a.vy0, a.vspan, a.nExp, MAP_GRID, a.heat);
   a.heatValid = a.mapRes.valid;
+  // The solver always names a best spot. Whether to believe it is another matter.
+  a.mapFlat = a.mapRes.valid && !wsl::mapLocated(a.mapRes);
+  a.mapFar = false;
   if (!a.surveyGps || !a.mapRes.valid) return;
+  if (a.mapFlat) {   // nothing to chase: keep the view on the walk
+    if (a.spanBoost > 0) a.spanBoost--;
+    return;
+  }
+  // Much further off than the walk is long: the direction is worth having, the
+  // distance is not (it rests on a fraction of a dB between one end and the other).
+  float bx0 = 1e9f, bx1 = -1e9f, by0 = 1e9f, by1 = -1e9f;
+  for (int i = 0; i < n; i++) {
+    bx0 = std::min(bx0, pts[i].x); bx1 = std::max(bx1, pts[i].x);
+    by0 = std::min(by0, pts[i].y); by1 = std::max(by1, pts[i].y);
+  }
+  const float walked = std::max(std::max(bx1 - bx0, by1 - by0), 5.0f);
+  const float fx = a.mapRes.x - (bx0 + bx1) * 0.5f, fy = a.mapRes.y - (by0 + by1) * 0.5f;
+  a.mapFar = fx * fx + fy * fy > 9.0f * walked * walked;
   // Estimate pinned to the edge: the source is probably further out, so widen
   // the search next time. Comfortably central again: narrow it back.
   const float u = (a.mapRes.x - a.vx0) / a.vspan, v = (a.mapRes.y - a.vy0) / a.vspan;
   const float edge = std::min(std::min(u, 1 - u), std::min(v, 1 - v));
-  if (edge < 0.05f && a.spanBoost < 6) a.spanBoost++;
+  if (edge < 0.05f && a.spanBoost < 6 && !a.mapFar) a.spanBoost++;
   else if (edge > 0.3f && a.spanBoost > 0) a.spanBoost--;
 }
+
+// The map has a spot for the source that is worth showing as one.
+static bool mapKnows(const App& a) { return a.mapRes.valid && !a.mapFlat && !a.mapFar; }
 
 void setTarget(App& a, const Dev& d) {
   a.hasTarget = true;
@@ -711,7 +732,7 @@ void logRow(const App& a, uint32_t now, wsl::LogRow& r) {
   r.posValid = a.surveyGps && a.posValid && a.gps.fix;
   r.posX = a.posX;
   r.posY = a.posY;
-  r.estValid = a.mapRes.valid;
+  r.estValid = mapKnows(a);
   r.estX = a.mapRes.x;
   r.estY = a.mapRes.y;
   r.estGeo = a.surveyGps && a.originSet;
@@ -1090,7 +1111,7 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
   if (a.heatValid) {   // where the readings say the source probably is
     float mn = 1e30f;
     for (float v : a.heat) mn = std::min(mn, v);
-    const float sigma2 = 2.0f * 4.0f * 4.0f;
+    const float sigma2 = wsl::kMapNoise2;
     for (int j = 0; j < MAP_GRID; j++) {
       const int r = a.vnorth ? MAP_GRID - 1 - j : j;   // north-up maps put row 0 at the bottom
       const int y0 = MAP_Y + r * MAP_S / MAP_GRID, y1 = MAP_Y + (r + 1) * MAP_S / MAP_GRID;
@@ -1131,7 +1152,7 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
     g.drawCircle(x, y, 23, live ? heatColor(level(n.filt.value + n.cal)) : C_DIM);
     txtf(g, x, y, F18, live ? C_TEXT : C_DIM, textdatum_t::middle_center, "R%d", i - WSL_MAX_WIRED);
   }
-  if (a.mapRes.valid) {
+  if (mapKnows(a)) {
     const int x = mapSX(a, a.mapRes.x), y = mapSY(a, a.mapRes.y);
     for (int r = 26; r <= 28; r++) g.drawCircle(x, y, r, C_TEXT);
     quad(g, x - 40, y, x - 14, y, 1.5f, C_TEXT);
@@ -1181,7 +1202,16 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
   int used = 0;
   for (size_t i = 0; i < a.survey.size(); i++) used += !gps || a.surveyN[i] >= 3;
   for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++) used += a.nodes[i].present && heard(a, a.nodes[i], now);
-  if (a.mapRes.valid) {
+  if (a.mapFlat) {   // a best spot exists, and means nothing
+    txt(g, "can't tell yet", px2, 180, F24, C_WARN);
+    txtf(g, px2, 224, F18, C_DIM, textdatum_t::top_left, "%d readings, all much alike", used);
+  } else if (a.mapFar) {
+    const float dx = a.mapRes.x - a.posX, dy = a.mapRes.y - a.posY;
+    if (a.posValid) txtf(g, px2, 174, F40, C_WARN, textdatum_t::top_left, "far off, %s",
+                         wsl::compassName(wsl::rad2deg(atan2f(dx, dy))));
+    else txt(g, "far off", px2, 174, F40, C_WARN);
+    txtf(g, px2, 224, F18, C_DIM, textdatum_t::top_left, "%d readings: too far to place", used);
+  } else if (a.mapRes.valid) {
     if (!gps) {
       txtf(g, px2, 174, F40, C_TEXT, textdatum_t::top_left, "%.1f, %.1f m", a.mapRes.x, a.mapRes.y);
     } else if (a.posValid) {
@@ -1203,7 +1233,14 @@ static void drawMap(App& a, LovyanGFX& g, uint32_t now) {
     txtf(g, px2, 224, F18, C_DIM, textdatum_t::top_left, "have %d", used);
   }
 
-  if (!gps) {
+  if (a.mapFlat) {
+    txt(g, "The signal is about the same wherever you have been, so", px, 284, F18, C_WARN);
+    txt(g, gps ? "it could be anywhere. Walk further, in two directions." : "it could be anywhere. Add stops that are further apart.",
+        px, 310, F18, C_WARN);
+  } else if (a.mapFar) {
+    txt(g, "It is well beyond where you have walked: the direction", px, 284, F18, C_WARN);
+    txt(g, "is a guide, the distance is not. Head that way.", px, 310, F18, C_WARN);
+  } else if (!gps) {
     txt(g, "Walk around. At each stop, wait 2 s, then tap the map", px, 284, F18, C_DIM);
     txt(g, "where you are standing. More spread-out stops = better.", px, 310, F18, C_DIM);
   } else if (a.gps.fix) {

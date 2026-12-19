@@ -35,6 +35,52 @@ static void tap(app::App& a, int x, int y, uint32_t now) {
 
 static float antennaDb(float off) { return -15.0f * (1 - 0.5f * (1 + cosf(wsl::deg2rad(off)))); }
 
+// A Tab5 with four nodes, a GPS receiver, one access point picked, on the Map tab.
+static void gpsMapSetup(app::App& b, uint32_t& t) {
+  for (int i = 0; i < 4; i++) app::nodePresence(b, i, true, WSL_CHIP_C3, t);
+  app::gpsStatus(b, true, "G7 @ 460800");
+  b.batt.known = true;
+  b.batt.percent = 44;
+  WslDevEntry e = {};
+  const uint8_t mac[6] = {0x3C, 0x71, 0xBF, 0x10, 0x20, 0x30};
+  memcpy(e.mac, mac, 6);
+  e.channel = 11;
+  e.kind = WSL_KIND_AP | WSL_KIND_HAS_SSID;
+  e.rssi = -60;
+  app::mergeDevice(b, 0, e, t);
+  app::setSsid(b, mac, "Workshop", 8);
+  t += 2000;
+  app::tick(b, t);
+  tap(b, 400, 136 + 20, t);                 // select it
+  tap(b, 1280 - 248 + 50, 720 - 60, t);     // Map
+}
+
+// 0.2 s of that walk: a GPS fix at x east, y north (metres), and the level the four antennas hear.
+static void gpsMapStep(app::App& b, wsl::NmeaParser& parser, uint32_t t, float x, float y, float courseDeg, float level) {
+  double lat, lon;
+  wsl::localToGeo(x, y, 47.6205, -122.3493, lat, lon);
+  const double alat = fabs(lat), alon = fabs(lon);
+  char body[2][160];
+  snprintf(body[0], sizeof(body[0]), "GNGGA,120000.00,%02d%010.7f,%c,%03d%010.7f,%c,1,17,0.9,56.0,M,-18.0,M,,",
+           (int)alat, (alat - (int)alat) * 60, lat >= 0 ? 'N' : 'S', (int)alon, (alon - (int)alon) * 60,
+           lon >= 0 ? 'E' : 'W');
+  snprintf(body[1], sizeof(body[1]), "GNRMC,120000.00,A,%02d%010.7f,%c,%03d%010.7f,%c,2.53,%05.1f,221126,,,A",
+           (int)alat, (alat - (int)alat) * 60, lat >= 0 ? 'N' : 'S', (int)alon, (alon - (int)alon) * 60,
+           lon >= 0 ? 'E' : 'W', (double)courseDeg);
+  for (auto& s : body) {
+    uint8_t sum = 0;
+    for (const char* p = s; *p; p++) sum ^= (uint8_t)*p;
+    char text[400];
+    snprintf(text, sizeof(text), "$%s*%02X\r\n", s, sum);
+    for (const char* p = text; *p; p++)
+      if (parser.feed(*p) != wsl::NmeaParser::NONE) app::gpsUpdate(b, parser.fix, t);
+  }
+  for (int half = 0; half < 2; half++) {
+    for (int n = 0; n < 4; n++) app::feedTrack(b, n, 3, 3 * (int)lroundf(level - 4.0f * n), t + half * 100);
+    app::tick(b, t + half * 100);
+  }
+}
+
 int main(int argc, char** argv) {
   const char* out = argc > 1 ? argv[1] : ".";
   char name[256];
@@ -179,6 +225,10 @@ int main(int argc, char** argv) {
   now += 600;
   app::tick(a, now);
   printf("map estimate %.1f, %.1f (true %.0f, %.0f) rms %.1f dB\n", a.mapRes.x, a.mapRes.y, sx, sy, a.mapRes.rmsDb);
+  if (!a.mapRes.valid || a.mapFlat || a.mapFar) {
+    printf("FAIL: the tapped map did not place the source\n");
+    rc = 1;
+  }
   snprintf(name, sizeof(name), "%s/4_map", out);
   shot(a, now, name);
 
@@ -245,7 +295,7 @@ int main(int argc, char** argv) {
     const float err = hypotf(b.mapRes.x - srcX, b.mapRes.y - srcY);
     printf("gps map: %d spots, estimate %.1f, %.1f (true %.0f, %.0f), error %.1f m, view %g m\n", (int)b.survey.size(),
            b.mapRes.x, b.mapRes.y, srcX, srcY, err, b.vspan);
-    if (!b.mapRes.valid || err > 8 || !b.surveyGps || !b.gps.fix) {
+    if (!b.mapRes.valid || err > 8 || !b.surveyGps || !b.gps.fix || b.mapFlat || b.mapFar) {
       printf("FAIL: GPS mapping did not locate the source\n");
       rc = 1;
     }
@@ -410,6 +460,58 @@ int main(int argc, char** argv) {
       rc = 1;
     }
     printf("toast: %s\n", c.toast);
+  }
+
+  // GPS maps that cannot place the source have to say so instead of naming a spot.
+  {
+    // Standing still: the position wanders over a small patch and the level hardly changes.
+    app::App b;
+    uint32_t t = 1000;
+    gpsMapSetup(b, t);
+    wsl::NmeaParser parser;
+    std::mt19937 r2(11);
+    float x = 0, y = 0;
+    for (int step = 0; step < 5 * 120; step++) {
+      t += 200;
+      x = fminf(7.5f, fmaxf(-7.5f, x + 0.5f * noise(r2)));
+      y = fminf(3.0f, fmaxf(-3.0f, y + 0.5f * noise(r2)));
+      gpsMapStep(b, parser, t, x, y, 0, -55 + 0.8f * noise(r2));
+    }
+    wsl::LogRow row;
+    app::logRow(b, t + 100, row);
+    printf("gps map, standing still: %d spots, gain %.1f, flat %d, far %d, view %g m\n", (int)b.survey.size(),
+           b.mapRes.gain, b.mapFlat, b.mapFar, b.vspan);
+    if (!b.mapRes.valid || !b.mapFlat || b.vspan > 50 || row.estValid) {
+      printf("FAIL: readings from one spot were turned into a position\n");
+      rc = 1;
+    }
+    snprintf(name, sizeof(name), "%s/6b_map_gps_cant_tell", out);
+    shot(b, t, name);
+  }
+  {
+    // A walk of 100 m east and 60 m north with the source another 330 m east:
+    // enough to say which way, not how far.
+    app::App b;
+    uint32_t t = 1000;
+    gpsMapSetup(b, t);
+    wsl::NmeaParser parser;
+    float x = 0, y = 0;
+    for (int step = 0; step < 5 * 140; step++) {
+      t += 200;
+      const bool east = x < 100;
+      if (y < 60) (east ? x : y) += 1.3f * 0.2f;
+      gpsMapStep(b, parser, t, x, y, east ? 90 : 0, -5 - 30 * log10f(hypotf(x - 430, y - 30)));
+    }
+    wsl::LogRow row;
+    app::logRow(b, t + 100, row);
+    printf("gps map, source far off: %d spots, gain %.1f, flat %d, far %d, estimate %.0f, %.0f, view %g m\n",
+           (int)b.survey.size(), b.mapRes.gain, b.mapFlat, b.mapFar, b.mapRes.x, b.mapRes.y, b.vspan);
+    if (!b.mapRes.valid || b.mapFlat || !b.mapFar || b.mapRes.x < 300 || row.estValid) {
+      printf("FAIL: a source far beyond the walk was not shown as such\n");
+      rc = 1;
+    }
+    snprintf(name, sizeof(name), "%s/6c_map_gps_far", out);
+    shot(b, t, name);
   }
   return rc;
 }

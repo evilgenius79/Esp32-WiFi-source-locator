@@ -41,7 +41,7 @@ This is a new project. Please read this before you buy parts.
 | Part | State |
 | --- | --- |
 | Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit; the cradle's corner brackets had to be notched by hand to free the Tab5's power button and Port A, and the print file has since been changed to match. That changed cradle and the newer table stand have not been printed yet. |
-| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt points at the chosen one. The battery read-out and the flipped screen work on that build. A GPS receiver (a Quectel LG290P board on G7) was found without any setting up, at 460800 baud, and gave a fix from 7 satellites while still indoors. The SD card is recognised. **Map, the log files themselves and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
+| Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt points at the chosen one. The battery read-out and the flipped screen work on that build. A GPS receiver (a Quectel LG290P board on G7) was found without any setting up, at 460800 baud, and gave a fix from 7 satellites while still indoors. The SD card is recognised. The Map tab records GPS readings and draws them, but **whether its estimate lands on the source has not been checked yet**; on the first try, with every reading taken in one small patch, it named a spot 100 m away that those readings could not support, and it now says "can't tell yet" instead. **The log files themselves and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
 | Direction finding (WiFi) | It works; the photo above is that check. Against a source in plain sight: held about two metres from an access point in the same room and aimed at it, the arrow read straight ahead (bearing 352, 95 % confidence), with the front antenna at -19 dBm and the other five 4 to 20 dB below it. The builder's verdict after trying it: "works extremely well". That is short range and line of sight; accuracy at a distance, through walls and off to the sides has not been measured. |
 | Bluetooth LE mode, **Hide unnamed** | New, and **not yet run on hardware**. The node firmware builds for the C3, S3 and C6, the advertisement parser is unit-tested, and the screens are checked in the PC preview. |
 | Locating maths, 802.11 frame parser, Bluetooth advertisement parser, GPS parser | Unit-tested on a PC. |
@@ -4075,6 +4075,12 @@ The firmware is young, so check these in order:
    which side the source is on. The map is north-up and zooms by itself. It
    shows the distance and compass direction from you to the estimate, and its
    latitude and longitude.
+
+   The map only names a spot when the readings can carry one. **can't tell
+   yet** means the signal was much the same everywhere you have been (standing
+   still gives this, however long you wait): walk further. **far off, E** means
+   the source is well outside your walk: the direction is a guide, the
+   distance is not, so head that way and it firms up.
 4. **Map without GPS** (indoors, or **Position: taps**): choose an **Area**
    size that covers the space, then walk and tap your position at each stop
    after standing still for two seconds. Three readings give a first estimate;

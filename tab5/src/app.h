@@ -161,6 +161,8 @@ struct App {
   float vx0 = 0, vy0 = 0, vspan = 20.0f;   // world square shown on the map = solver search area
   bool vnorth = false;
   wsl::MapResult mapRes;
+  bool mapFlat = false;          // the readings are too alike to say where the source is
+  bool mapFar = false;           // GPS map: it is too far outside the walk to say how far
   float heat[MAP_GRID * MAP_GRID];
   bool heatValid = false;
   uint32_t lastMapMs = 0;

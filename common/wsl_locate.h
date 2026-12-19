@@ -144,7 +144,13 @@ struct MapResult {
   float x = 0, y = 0;
   float txDbm = 0;   // fitted RSSI at 1 m
   float rmsDb = 0;   // how well the model fits the readings
+  float gain = 0;    // dB^2: how much better it fits than "too far away to tell" (see mapLocated)
 };
+
+// Readings are taken to scatter about 4 dB around the model. A squared error
+// divided by this (2 x 4 x 4) is how many times less likely, in powers of e,
+// one spot is than another: the heat map and mapLocated() both go by it.
+constexpr float kMapNoise2 = 32.0f;
 
 // Sum of squared error (dB^2) of the best log-distance fit with the source at (x, y):
 //   rssi = A - 10 * nExp * log10(distance)
@@ -176,6 +182,7 @@ inline MapResult solveMap(const MapPoint* p, int n, float x0, float y0, float si
                           int grid, float* sseGrid = nullptr) {
   MapResult r;
   if (n < 3 || grid < 2) return r;
+  if (n > 64) n = 64;   // as many as mapSse takes
   const float step = size / grid;
   float best = 1e30f;
   int bi = 0, bj = 0;
@@ -200,8 +207,21 @@ inline MapResult solveMap(const MapPoint* p, int n, float x0, float y0, float si
   }
   mapSse(p, n, r.x, r.y, nExp, &r.txDbm);
   r.rmsDb = sqrtf(best / n);
+  // From a source a long way off the level is the same everywhere. How much
+  // better than that the best spot fits is all the readings say about "where".
+  float mean = 0, flat = 0;
+  for (int i = 0; i < n; i++) mean += p[i].rssi;
+  mean /= n;
+  for (int i = 0; i < n; i++) flat += (p[i].rssi - mean) * (p[i].rssi - mean);
+  r.gain = flat - best;
   r.valid = true;
   return r;
 }
+
+// A fit always names a best spot, even for readings that are all alike. This
+// says whether it means anything: false while "somewhere far away, in no
+// particular direction" explains the readings nearly as well. The cure is
+// always the same: readings from further apart.
+inline bool mapLocated(const MapResult& r) { return r.valid && r.gain >= kMapNoise2; }
 
 }  // namespace wsl

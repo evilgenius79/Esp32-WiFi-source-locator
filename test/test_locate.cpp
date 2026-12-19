@@ -392,6 +392,7 @@ static void testMap() {
     CHECK(r.valid && hypotf(r.x - sx, r.y - sy) < 0.3f, "got %.2f,%.2f", r.x, r.y);
     CHECK(fabsf(r.txDbm + 40) < 1.0f, "tx %.1f", r.txDbm);
     CHECK(r.rmsDb < 0.5f, "rms %.2f", r.rmsDb);
+    CHECK(wsl::mapLocated(r), "exact readings from all round the source place it (gain %.0f)", r.gain);
   }
 
   // Noisy data (4 dB sigma is typical indoors): report the error honestly.
@@ -416,6 +417,42 @@ static void testMap() {
 
   wsl::MapPoint two[2] = {{0, 0, -50}, {5, 5, -60}};
   CHECK(!wsl::solveMap(two, 2, 0, 0, 20, nExp, 48).valid, "needs 3 points");
+
+  // A fit always names a best spot. mapLocated() says whether it means anything.
+  {
+    // The same level everywhere: no information at all.
+    wsl::MapPoint same[6] = {{0, 0, -55}, {4, 1, -55}, {8, 0, -55}, {12, 2, -55}, {3, 5, -55}, {9, 6, -55}};
+    wsl::MapResult r = wsl::solveMap(same, 6, -10, -10, 40, nExp, 48);
+    CHECK(r.valid && !wsl::mapLocated(r), "identical readings place nothing (gain %.1f)", r.gain);
+
+    // Standing more or less still while the position wanders: 23 spots in a
+    // 15 m x 6 m patch, levels within a dB or so of each other.
+    std::uniform_real_distribution<float> ux(0.0f, 15.0f), uy(0.0f, 6.0f);
+    int still = 0, farAway = 0, walked = 0;
+    const int trials = 200;
+    for (int t = 0; t < trials; t++) {
+      wsl::MapPoint p[40];
+      for (int i = 0; i < 23; i++) p[i] = {ux(rng), uy(rng), -55 + 1.0f * noise(rng)};
+      still += wsl::mapLocated(wsl::solveMap(p, 23, -17.5f, -22, 50, nExp, 40));
+      // The same patch with a real source 104 m to the south: under 2 dB from end to end.
+      for (int i = 0; i < 23; i++)
+        p[i].rssi = -36 - 10 * nExp * log10f(hypotf(p[i].x - 7, p[i].y + 104)) + 1.0f * noise(rng);
+      farAway += wsl::mapLocated(wsl::solveMap(p, 23, -17.5f, -22, 50, nExp, 40));
+      // A proper walk: 40 m east, then 30 m north, past a source 20 m off the corner.
+      for (int i = 0; i < 36; i++) {
+        p[i].x = i < 20 ? i * 2.0f : 40.0f;
+        p[i].y = i < 20 ? 0.0f : (i - 20) * 2.0f;
+        p[i].rssi = -36 - 10 * nExp * log10f(fmaxf(0.5f, hypotf(p[i].x - 25, p[i].y - 18))) + 4.0f * noise(rng);
+      }
+      walked += wsl::mapLocated(wsl::solveMap(p, 36, -20, -25, 80, nExp, 40));
+    }
+    printf("map      readings enough to place the source: standing still %d%%, source far beyond a short walk %d%%, "
+           "a real walk past it %d%%\n", still * 100 / trials, farAway * 100 / trials, walked * 100 / trials);
+    CHECK(still * 20 <= trials, "standing still must not produce a position (%d of %d did)", still, trials);
+    CHECK(farAway * 5 <= trials, "a source far beyond a short walk is rarely 'placed' (%d of %d)", farAway, trials);
+    // (Not every time: with 4 dB of noise on each reading, now and then they do come out looking flat.)
+    CHECK(walked * 10 >= trials * 9, "a real walk past the source places it (%d of %d)", walked, trials);
+  }
 }
 
 static void testProto() {
