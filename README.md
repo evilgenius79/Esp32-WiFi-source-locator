@@ -25,6 +25,15 @@ part to see what it is.
 
 The screenshots come from the PC preview in `tab5/sim`, using simulated signals.
 
+## In use
+
+<img src="docs/in_use.jpg" width="360" alt="The finished unit held in one hand and aimed at a WiFi router on a dresser across the room. The arrow on its screen points straight ahead at the router.">
+
+The first build, aimed at an access point across the room (circled, top). The
+Hunt screen (circled, bottom) points straight at it: bearing 352, "straight
+ahead", with the front antenna at -19 dBm and the other five 4 to 20 dB lower.
+The network's name is covered in the photo.
+
 ## Status
 
 This is a new project. Please read this before you buy parts.
@@ -33,7 +42,7 @@ This is a new project. Please read this before you buy parts.
 | --- | --- |
 | Printed holder | Printed and assembled once, with six XIAO ESP32-C3 boards in the bays. The antennas, tablet, cradle and handle fit; the cradle's corner brackets had to be notched by hand to free the Tab5's power button and Port A, and the print file has since been changed to match. That changed cradle and the newer table stand have not been printed yet. |
 | Firmware for the XIAO nodes and the Tab5 | Running on one build: a Tab5 with six XIAO ESP32-C3 nodes on the one-edge wiring. Scan lists real networks and clients, and Hunt points at the chosen one. The battery read-out and the flipped screen work on that build. **Map, GPS, the SD card log and remote nodes have not been tried on hardware yet**, and the S3 and C6 builds have only been compiled. |
-| Direction finding (WiFi) | It works. First check against a source in plain sight: held about two metres from an access point in the same room and aimed at it, the arrow read straight ahead (bearing 352, 95 % confidence), with the front antenna at -19 dBm and the other five 4 to 20 dB below it. The builder's verdict after trying it: "works extremely well". That is short range and line of sight; accuracy at a distance, through walls and off to the sides has not been measured. |
+| Direction finding (WiFi) | It works; the photo above is that check. Against a source in plain sight: held about two metres from an access point in the same room and aimed at it, the arrow read straight ahead (bearing 352, 95 % confidence), with the front antenna at -19 dBm and the other five 4 to 20 dB below it. The builder's verdict after trying it: "works extremely well". That is short range and line of sight; accuracy at a distance, through walls and off to the sides has not been measured. |
 | Bluetooth LE mode, **Hide unnamed** | New, and **not yet run on hardware**. The node firmware builds for the C3, S3 and C6, the advertisement parser is unit-tested, and the screens are checked in the PC preview. |
 | Locating maths, 802.11 frame parser, Bluetooth advertisement parser, GPS parser | Unit-tested on a PC. |
 | Screens | Checked in a PC preview with simulated signals. |
