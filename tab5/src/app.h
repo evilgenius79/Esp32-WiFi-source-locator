@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "wsl_ble.h"
+#include "wsl_fw.h"
 #include "wsl_locate.h"
 #include "wsl_log.h"
 #include "wsl_nmea.h"
@@ -30,7 +31,9 @@ enum Radio : uint8_t { RADIO_WIFI, RADIO_BLE };   // what the nodes listen for
 struct Node {
   bool present = false;
   uint8_t chip = 0;
-  uint8_t caps = 0;    // WSL_FLAG_* from its last status: knows Bluetooth? listening for it?
+  uint8_t caps = 0;    // WSL_FLAG_* from its last status: knows Bluetooth? listening for it? takes updates?
+  bool fwKnown = false;      // it has said which firmware it runs (firmware from version 4 on does)
+  uint16_t fwVersion = 0;
   uint8_t fails = 0;
   uint32_t errors = 0;
   uint32_t lastOkMs = 0;
@@ -88,6 +91,54 @@ struct SdCard {
   uint16_t fileNo = 0;       // huntNNNN.csv
   uint32_t rows = 0;         // written to that file
   uint32_t dropped = 0;      // rows lost because the card could not keep up
+};
+
+// --- New firmware for the nodes, from the SD card (see wsl_fw.h).
+
+// A node firmware file found on the card. The hardware layer keeps the program
+// itself in memory for as long as it is listed here.
+struct FwFile {
+  const uint8_t* data = nullptr;
+  uint32_t size = 0, crc32 = 0;
+  uint16_t version = 0;
+  char name[40] = {0};
+};
+
+// What the card holds: for each kind of board, the newest file there is.
+struct FwCard {
+  FwFile chip[4];          // by WSL_CHIP_*
+  uint8_t why = 0;         // a .bin file that cannot be used, and what is wrong with it (wsl::FW_FILE_*)
+  char badName[40] = {0};
+};
+
+enum FwDialog : uint8_t { FWD_NONE, FWD_OFFER, FWD_RUNNING, FWD_RESULT };
+
+enum FwNodeState : uint8_t {
+  FWN_ABSENT,     // nobody at this address
+  FWN_OLD,        // firmware from before updates over the wires: needs USB once more
+  FWN_NO_FILE,    // nothing on the card for this kind of board
+  FWN_SAME,       // already runs what the card has, or something newer
+  FWN_DUE,        // older than the card's: to be sent
+  FWN_NOW,        // being sent
+  FWN_OK,
+  FWN_FAILED,     // see why[] and nodeErr[]
+  FWN_NOT_SENT,   // its turn never came: the update was stopped
+};
+
+struct Fw {
+  FwCard card;
+  uint16_t cardGen = 0;      // counts the times the card was read
+  uint16_t offeredGen = 0;   // the reading for which an update has been offered already
+  uint8_t dialog = FWD_NONE;
+  uint32_t openedMs = 0;     // when the dialog came up: taps just after it are not meant for it
+  uint8_t state[WSL_MAX_WIRED] = {0};                      // FwNodeState, from the moment an update starts
+  uint8_t why[WSL_MAX_WIRED] = {0}, nodeErr[WSL_MAX_WIRED] = {0};
+  uint16_t from[WSL_MAX_WIRED] = {0}, to[WSL_MAX_WIRED] = {0};   // versions, for the record on screen
+  int8_t cur = -1;           // the node being sent to
+  bool stopping = false;
+  uint32_t startMs = 0, endMs = 0;
+  uint32_t doneBytes = 0, totalBytes = 0;   // nodes finished so far / everything this run has to send
+  wsl::FwSender tx;
 };
 
 struct Btn {
@@ -179,6 +230,7 @@ struct App {
 
   Battery batt;
   SdCard sd;
+  Fw fw;
 
   // Timing, filled in by the hardware layer and shown on the Nodes screen.
   struct Perf {
@@ -198,6 +250,18 @@ void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now);
 void gpsStatus(App& a, bool present, const char* port);         // receiver found / lost / being searched for
 void gpsUpdate(App& a, const wsl::GpsFix& f, uint32_t now);      // after each position sentence
 void sdStatus(App& a, const SdCard& s, uint32_t now);            // what the SD card is doing
+
+// --- new firmware for the nodes
+// One .bin file from the card, already examined by wsl::fwScanImage; `program`
+// is where its program starts in memory. True: it is now the file listed for
+// its kind of board, and has to stay in memory.
+bool fwCardAdd(FwCard& c, const char* name, const wsl::FwFileInfo& info, const uint8_t* program);
+void fwCard(App& a, const FwCard& c);                            // the card has been read (or is gone)
+// A node has said what it runs. Returns what to tell it in reply, if anything
+// (WSL_CMD_FW_KEEP, WSL_CMD_FW_ABORT; 0: nothing). Not while fwBusy.
+uint8_t nodeFirmware(App& a, int node, const WslFwResp& r);
+bool fwBusy(const App& a);                                       // an update has the node bus to itself
+void fwStep(App& a, wsl::FwBus& bus, uint32_t now);              // while fwBusy: as often as there is time for
 
 // --- logic
 void tick(App& a, uint32_t now);

@@ -16,5 +16,5 @@ if [ ! -f .pio/sim/libgfx.a ]; then
   done
   ar rcs .pio/sim/libgfx.a .pio/sim/*.o
 fi
-g++ -O2 -std=c++17 -Wall -DLGFX_LINUX_FB -I$GFX -I../common sim/sim.cpp src/app.cpp .pio/sim/libgfx.a -o .pio/sim/sim
+g++ -O2 -std=c++17 -Wall -DLGFX_LINUX_FB -I$GFX -I../common -I../test sim/sim.cpp src/app.cpp .pio/sim/libgfx.a -o .pio/sim/sim
 .pio/sim/sim "$OUT"

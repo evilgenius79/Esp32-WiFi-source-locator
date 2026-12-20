@@ -62,6 +62,7 @@ The network's name is covered in the photo.
 - [Antennas](#antennas)
 - [GPS receiver](#gps-receiver-optional)
 - [SD card log](#sd-card-log-optional)
+- [Updating the nodes from the SD card](#updating-the-nodes-from-the-sd-card)
 - [Remote nodes](#remote-nodes-optional)
 
 **The project**
@@ -86,8 +87,9 @@ parts.
 | Map | **Runs; accuracy not checked yet.** It records GPS readings and draws them. It has not been tried against a source at a known spot. On the first try, with every reading taken in one small patch, it named a spot 100 m away that those readings could not support. It now says "can't tell yet" in that case; that fix has not been back on hardware. |
 | SD card log | The card is recognised. **The log files themselves have not been checked.** |
 | Bluetooth LE mode, **Hide unnamed** | **Not run on hardware yet.** The firmware builds, the advertisement parser is unit-tested, and the screens are checked in the PC preview. |
+| Updating the nodes from the SD card | **Not run on hardware yet.** The update logic is unit-tested on a PC against simulated nodes: lost and damaged pieces, slow wiring, a node that restarts half way, an update stopped at any point, firmware that does not start or cannot make itself heard. The screens are checked in the PC preview. How it behaves on the real wires, and the fall-back to the old firmware on a real node, have not been tried. |
 | Remote nodes | **Not tried on hardware.** |
-| XIAO S3 and C6 as nodes | **Compiled only.** The one build uses C3 boards. |
+| XIAO S3 and C6 as nodes | **Compiled only.** The one build uses C3 boards. There is a specific doubt about the C6: in the version of the Arduino core this project builds with, the part that lets a node answer the Tab5 over the wires has code for the C3 and S3 but none for the C6. Nobody has tried one. The C3 is the safe choice. |
 | Printed holder | **Printed and assembled once.** The antennas, tablet, cradle and handle fit. The cradle's corner brackets had to be notched by hand to free the Tab5's power button and Port A; the print file has since been changed to match. |
 | Changed cradle, table stand | **Not printed yet.** |
 | Locating maths, WiFi frame parser, Bluetooth parser, GPS parser | Unit-tested on a PC. |
@@ -134,7 +136,7 @@ For the build shown here, with six antennas:
 | | Thin hook-up wire, heat-shrink tube | Solder the joints; push-on jumper sockets work loose in a handheld |
 | 1 | Capacitor, 470 to 1000 uF, 10 V or more | Optional. Across 5V and GND at the junction. |
 | 0-1 | GPS, GNSS or RTK receiver with a 3.3 V serial output | Optional. See [GPS receiver](#gps-receiver-optional). |
-| 0-1 | microSD card, formatted FAT32 | Optional. Every hunt is logged to it. See [SD card log](#sd-card-log-optional). |
+| 0-1 | microSD card, formatted FAT32 | Optional. Every hunt is logged to it, and it carries new firmware to the nodes. See [SD card log](#sd-card-log-optional) and [Updating the nodes](#updating-the-nodes-from-the-sd-card). |
 | 0-8 | Extra XIAOs and USB power banks | Optional remote nodes for the map |
 
 You also need a soldering iron, a 3D printer (or someone who has one) and a
@@ -215,6 +217,9 @@ Good to know:
   firmware work together for WiFi. Bluetooth needs both: a Tab5 that can ask
   for it, and nodes that know it. The Nodes tab marks a node that does not as
   *WiFi only*.
+- **Updating the nodes later, without USB:** once a node runs firmware version
+  4 or later, the Tab5 can send it new firmware from a file on its SD card. See
+  [Updating the nodes from the SD card](#updating-the-nodes-from-the-sd-card).
 - **Tab5 will not accept an upload:** hold its reset button for about two
   seconds until the LED blinks quickly, then try again.
 - **Tab5 mounted the other way up:** tap **Flip screen** on the Nodes tab; it
@@ -443,19 +448,22 @@ One row for each antenna's board:
 
 | Column | Meaning |
 | --- | --- |
-| **Board** | Which XIAO it is. In Bluetooth mode a note beside it says *Bluetooth* (listening), *changing* (restarting), *WiFi only* (older firmware on that node) or *BLE failed* (its Bluetooth radio did not start). |
+| **Board** | Which XIAO it is, and the version of its firmware (*v4*). A node that shows no version runs firmware older than version 4. In Bluetooth mode a note beside it says *Bluetooth* (listening), *changing* (restarting), *WiFi only* (older firmware on that node) or *BLE failed* (its Bluetooth radio did not start). |
 | **Signal** | How strongly it hears the target, or *scanning* |
 | **Frames/s** | How many of the target's transmissions it catches each second |
 | **Cal** | The correction from **Spin cal**, in dB. All zeros means it has not been done. |
 | **Errors** | Exchanges with the Tab5 that had to be repeated |
 | **Antenna direction** | Where that antenna points: 0 is straight ahead, clockwise seen from above. Change it with **-** and **+** if your ring is built differently. |
 
-Below the list are the GPS and SD card states, and four buttons:
+Below the list are the GPS and SD card states, and five buttons:
 
 - **Even spacing** sets the antenna directions evenly round the circle.
 - **Reset calibration** forgets the spin calibration.
 - **Remote nodes** switches [remote nodes](#remote-nodes-optional) on or off.
 - **Flip screen** turns the picture 180 degrees.
+- **Update nodes** shows what node firmware the SD card holds and sends it to
+  the nodes. It is lit when the card has something newer than a node runs. See
+  [Updating the nodes from the SD card](#updating-the-nodes-from-the-sd-card).
 
 ### Good to know
 
@@ -489,6 +497,10 @@ Below the list are the GPS and SD card states, and four buttons:
 | GPS: *not found* or *no NMEA* | The receiver's TX goes to one of the searched pins, and its ground to the Tab5's. Its serial output must be 3.3 V. Give the search 15 seconds. See [GPS receiver](#gps-receiver-optional). |
 | GPS is found but there is no fix | The antenna needs open sky. Indoors, set **Position** to taps on the Map. |
 | SD card: *not readable* | The card must be FAT32. Cards over 32 GB come as exFAT and have to be reformatted. |
+| **Update nodes** says *needs one more update over USB first* | That node runs firmware older than version 4, which cannot take an update over the wires. Flash it over USB once more; after that the SD card will do. |
+| New node firmware is on the card but no update is offered | The card is read when it goes in: take it out and put it back. The file must end in `.bin` and sit at the top of the card or in its `wsl` folder. Nothing is offered while you are hunting, or when the nodes already run that version. **Update nodes** on the Nodes tab shows what the card holds and why a file was turned down. |
+| An update ends with *too much got lost on the wires*, or shows many pieces *repeated* | The same cure as for a climbing *Errors* count: the two pull-up resistors, shorter wiring. Then **Try those again**. The node still runs its old firmware meanwhile. |
+| A node *went back to its old firmware* | The new firmware started, but the Tab5 did not hear it answer within 40 seconds, so the node dropped it. Tap **Try those again**. If it happens every time, that firmware file is at fault, not the node. |
 | The Map says "can't tell yet" | The signal was much the same everywhere you have been. Walk further, in two directions. |
 | The Bluetooth list stays empty | Open the Nodes tab and read the note beside each board. A node's console says more: `info` prints `radio=bluetooth`, how many advertisements it has heard and, after a failed start, the step it stopped at. |
 | The battery percentage jumps about | It is worked out from the voltage, so it reads high on charge and sags under load. Treat it as a rough guide. |
@@ -604,6 +616,92 @@ start with `#` are notes: the target's address, name and channel, each
 antenna's direction and calibration, and each reading tapped on the map. A new
 note is written whenever one of those changes.
 
+## Updating the nodes from the SD card
+
+Once the nodes are soldered into the hub, their USB sockets are hard to get at.
+So the Tab5 can give them new firmware itself: it reads the file from its
+microSD card and sends it to one node after another over the same four wires it
+talks to them on. No radio is used.
+
+**This has not run on real hardware yet.** It is tested on a PC against
+simulated nodes; see [Status](#status). The first tries on real nodes may well
+turn up problems. A failed update leaves a node on the firmware it had.
+
+### One last time over USB
+
+Only node firmware from **version 4** on knows how to take an update. A node on
+an older version has to be flashed over USB once more, as in
+[step 2](#2-flash-the-firmware). The Nodes tab shows each node's version beside
+its board; a node that shows none is older than 4.
+
+### How to do it
+
+1. Build the node firmware. One file serves every node of the same board type:
+
+   ```sh
+   cd node
+   pio run -e c3        # or s3, c6
+   ```
+
+   The file is `node/.pio/build/c3/firmware.bin`. (`tools/build_firmware.sh`
+   also writes it, as `firmware/node-update-xiao-c3.bin`.)
+2. Copy it onto the microSD card: at the top of the card, or into its `wsl`
+   folder. Any name will do as long as it ends in `.bin`.
+3. Put the card into the Tab5. The card is read when it goes in, and when the
+   Tab5 is switched on.
+4. If the file is newer than what a node runs, the Tab5 offers the update by
+   itself. Tap **Update ... nodes**. At any other time, **Update nodes** on the
+   Nodes tab brings up the same screen; it also lets you send a file of the
+   same version again.
+5. Leave it to work. The nodes are done one after the other. Each one makes
+   room, takes the firmware (a bar shows how far it is), checks it and restarts
+   into it. **Stop** breaks off: the node in hand keeps its old firmware,
+   unless it already has all of the new one, and the nodes still waiting are
+   left alone.
+
+![The update screen: two nodes updated, the third at 43 %, three waiting their turn](docs/update.png)
+
+The screen while an update runs (from the PC preview).
+
+Good to know:
+
+- **A node stays who it is.** Its number and its data pins are kept through an
+  update, whatever the file was built for. So the flags `-DNODE_ID=...` and
+  `-DSAME_SIDE_WIRING` do not matter for this file. (Flashing a node over USB
+  is different: that always makes it what the flashed firmware was built for.)
+- **`-DUSE_EXT_ANTENNA` does matter.** It is part of the program. Build the file
+  for XIAO C6 nodes with it, as before.
+- **How long it takes.** Roughly a minute for each node on wiring that carries
+  a fast bus, and up to about two and a half minutes on wiring that does not.
+  These are estimates from the simulation, not measurements. The Tab5 tries
+  400 kHz first, then 200, and otherwise sends at the usual 100 kHz. The speed
+  in use is shown beside the bar.
+- **Hunting waits.** While an update runs, the Tab5 talks to nobody else.
+- **Several files on the card.** The newest version for each board type is
+  used, so one card can carry files for C3, S3 and C6 nodes. The complete
+  images that are flashed over USB at address 0x0 are recognised as well.
+- **Files that are turned down:** node firmware older than version 4, firmware
+  for remote nodes, the Tab5's own firmware, node firmware that needs a newer
+  Tab5 firmware than the one running, and anything damaged or cut short. The
+  screen names the file and says why.
+- **Remote nodes** have no wires to the Tab5 and are still updated over USB.
+
+### If something goes wrong
+
+A node has room for two copies of its firmware. The new one goes into the spare
+place, and the one that is running is not touched until the new one has arrived
+whole and been checked.
+
+| What happens | What the node does |
+| --- | --- |
+| The power goes, a wire comes off, or you tap **Stop** while the firmware is on its way | It keeps running the firmware it had. Told to stop, or having heard nothing more for 10 seconds, it restarts and carries on as before. |
+| A piece arrives damaged or not at all | The Tab5 sends it again. Every piece carries a checksum, and the node only counts a piece once it is written. |
+| The whole file arrives, but is not what was sent | The node checks it twice, against a checksum from the Tab5 and against the fingerprint (SHA-256) at the end of the file, and refuses it. |
+| The new firmware starts, but cannot talk to the Tab5, or hangs | The new firmware is on trial. The Tab5 asks it what it runs and, once the answer has arrived in one piece, tells it to stay. If that has not happened within 40 seconds, the node goes back to the old firmware by itself. The Tab5 then reports *went back to its old firmware*. |
+
+One case is not covered: new firmware that talks to the Tab5 perfectly well but
+is broken in some other way. That node needs its USB cable again.
+
 ## Remote nodes (optional)
 
 Extra XIAOs can sit at fixed spots and feed the map over ESP-NOW. They need
@@ -639,6 +737,7 @@ real test. [Status](#status) has the details.
 - [ ] The Map with GPS, outdoors, against a source at a known spot
 - [ ] The Map's "can't tell yet" and "far off" messages
 - [ ] The SD card log: open a file and check its columns
+- [ ] Updating the nodes from the SD card, on real nodes and real wiring
 - [ ] Remote nodes
 - [ ] XIAO S3 and C6 as nodes
 - [ ] Print the changed cradle and the table stand
@@ -666,6 +765,7 @@ real test. [Status](#status) has the details.
 | **Log viewer** | A web page that opens the SD card logs and replays a hunt on a map. | No firmware change |
 | **Antenna pattern calibration** | Learn each antenna's real beam shape from the fox beacon, for a more accurate arrow than Spin cal alone gives. | The fox beacon |
 | **Bluetooth names on request** | Ask devices for their names instead of only listening, so fewer rows say "(no name)". It makes the nodes transmit, so it would be a switch that is off by default. | Firmware only |
+| **The Tab5 updating itself from the card** | The same for the Tab5's own firmware, so that no computer is needed after the first flash. | Firmware only |
 | **A screen that turns itself** | Use the Tab5's motion sensor in place of the **Flip screen** button. | Firmware only |
 | **GPS on the Tab5's USB port** | One cable in place of three soldered wires. | A USB serial driver in the Tab5 firmware, which would have to be written |
 | **5 GHz** | Hunt networks on the 5 GHz band. | XIAO ESP32-C5 boards and 5 GHz antennas |
@@ -706,8 +806,8 @@ real test. [Status](#status) has the details.
 | `node/` | XIAO firmware: WiFi packet sniffer, Bluetooth LE scanner, I2C slave, ESP-NOW relay and remote node |
 | `tab5/` | Tab5 firmware: `main.cpp` (hardware), `app.cpp` (logic and screens) |
 | `tab5/sim/` | PC preview that renders the screens to image files |
-| `common/` | Shared code: wire protocol, 802.11 frame parser, Bluetooth advertisement parser, NMEA parser, locating maths, log format |
-| `test/` | Unit tests that run on a PC |
+| `common/` | Shared code: wire protocol, 802.11 frame parser, Bluetooth advertisement parser, NMEA parser, locating maths, log format, and sending new firmware to a node (`wsl_fw.h`) |
+| `test/` | Unit tests that run on a PC, with stand-ins for the node bus and the nodes on it (`fw_fake.h`) |
 | `hardware/` | The printable holder: OpenSCAD model, print files, assembly notes |
 | `hardware/viewer/`, `docs/viewer/` | Source and output of the interactive 3D viewer |
 | `docs/make_diagrams.py` | Draws the wiring and pin diagrams |
@@ -724,7 +824,11 @@ tab5/sim/build.sh
 # FLIP=1 builds the Tab5 with its screen turned 180 degrees.
 # tab5-update.bin goes at 0x10000 instead: it updates a Tab5 that already runs
 # this firmware and keeps its saved settings, which a complete image erases.
+# node-update-xiao-c3.bin is for the Tab5's SD card: the Tab5 sends it to the nodes.
 tools/build_firmware.sh
+
+# What the Tab5 would make of a firmware file: its version, its board, or why not
+/tmp/test_locate firmware/node-update-xiao-c3.bin
 
 # Print files, pictures and the 3D viewer, after changing hardware/holder.scad
 hardware/build.sh

@@ -2,13 +2,20 @@
 # Builds ready-to-flash firmware files into firmware/ (not kept in git):
 #
 #   node0-xiao-c3-one-edge.bin ... node5-...   one file per sensor node id
+#   node-update-xiao-c3.bin                     the node program alone, for the Tab5's SD card
 #   tab5.bin                                    the M5Stack Tab5
 #   tab5-update.bin                             the Tab5 again, as an update (see below)
 #
-# Every file but the last is a complete image. Flash it at address 0x0, for
-# example with
+# The node0... files and tab5.bin are complete images. Flash them at address
+# 0x0, for example with
 #   esptool --chip esp32c3 write-flash 0x0 firmware/node0-xiao-c3-one-edge.bin
 # or with a browser-based flasher.
+#
+# node-update-xiao-c3.bin is not flashed from a computer: copy it onto the
+# Tab5's microSD card and the Tab5 sends it to every node of that board type
+# (nodes that run firmware version 4 or later; see "Updating the nodes from the
+# SD card" in the README). One file does for all of them: a node keeps its own
+# id and wiring through such an update.
 #
 # A complete image also erases the Tab5's saved settings (antenna directions,
 # calibration, GPS pin). tab5-update.bin is the program alone: flashed at
@@ -52,6 +59,10 @@ while [ "$id" -lt "$NODES" ]; do
   merge "esp32$BOARD" 0x0 "node/.pio/build/$BOARD" "firmware/node$id-xiao-$BOARD-$WIRING.bin"
   id=$((id + 1))
 done
+if [ "$NODES" -gt 0 ]; then
+  cp "node/.pio/build/$BOARD/firmware.bin" "firmware/node-update-xiao-$BOARD.bin"
+  echo "firmware/node-update-xiao-$BOARD.bin   (for the Tab5's SD card, not for USB)"
+fi
 
 TAB5=tab5
 [ "$FLIP" = "1" ] && TAB5=tab5-flipped

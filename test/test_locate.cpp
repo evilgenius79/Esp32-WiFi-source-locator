@@ -1,5 +1,6 @@
-// Host-side tests for the locating math and the wire protocol.
+// Host-side tests for the locating math, the wire protocol and the firmware update.
 //   g++ -std=c++17 -I common test/test_locate.cpp -o /tmp/test_locate && /tmp/test_locate
+// Given firmware files as arguments, it says what the Tab5 would make of each instead.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,8 +9,10 @@
 
 #include <vector>
 
+#include "fw_fake.h"
 #include "wsl_ble.h"
 #include "wsl_frame.h"
+#include "wsl_fw.h"
 #include "wsl_locate.h"
 #include "wsl_log.h"
 #include "wsl_nmea.h"
@@ -749,7 +752,736 @@ static void testGeo() {
             !strcmp(wsl::compassName(359), "N") && !strcmp(wsl::compassName(180), "S"), "compass names");
 }
 
-int main() {
+
+// ---------------------------------------------------------------- firmware over the wire
+
+// Runs one update to its end, a millisecond of everybody's time per turn.
+static void runUpdate(wsl::FwSender& s, fake::Bus& bus, uint32_t& now, uint32_t limitMs = 600000) {
+  for (const uint32_t until = now + limitMs; s.running() && now != until;) {
+    now++;
+    bus.tick(now);
+    s.step(bus, now);
+  }
+}
+
+static void testFirmwareFiles() {
+  // The checksums, against the published test values.
+  CHECK(wsl::fwCrc32((const uint8_t*)"123456789", 9) == 0xCBF43926u, "crc32");
+  CHECK(wsl::fwCrc32((const uint8_t*)"6789", 4, wsl::fwCrc32((const uint8_t*)"12345", 5)) == 0xCBF43926u, "crc32 in two parts");
+  CHECK(wsl::fwCrc16((const uint8_t*)"123456789", 9) == 0x29B1, "crc16");
+  auto shaHex = [](const std::string& in, size_t step) {
+    wsl::Sha256 sha;
+    for (size_t i = 0; i < in.size(); i += step) sha.add((const uint8_t*)in.data() + i, std::min(step, in.size() - i));
+    uint8_t h[32];
+    sha.finish(h);
+    std::string out;
+    char b[3];
+    for (uint8_t v : h) {
+      snprintf(b, sizeof(b), "%02x", v);
+      out += b;
+    }
+    return out;
+  };
+  CHECK(shaHex("", 1) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 of nothing");
+  CHECK(shaHex("abc", 1) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc");
+  const std::string million(1000000, 'a');
+  for (size_t step : {1000000u, 64u, 61u, 7u})
+    CHECK(shaHex(million, step) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "sha256, %u at a time",
+          (unsigned)step);
+
+  // The tag is worked out by the compiler, and found again in a file.
+  static constexpr wsl::FwTag tag = wsl::fwMakeTag(4, WSL_CHIP_C3, wsl::FW_ROLE_WIRED);
+  static_assert(tag.version == 4 && tag.magic[0] == 'W', "the tag is a compile-time constant");
+  CHECK(tag.crc == wsl_crc8((const uint8_t*)&tag, sizeof(tag) - 1), "tag check byte");
+
+  const std::vector<uint8_t> app = fake::makeImage(WSL_CHIP_C3, 5, 300000, 1);
+  wsl::FwFileInfo info;
+  CHECK(wsl::fwScanImage(app.data(), app.size(), info), "a good file was turned down: %u", info.why);
+  CHECK(info.chip == WSL_CHIP_C3 && info.version == 5 && info.start == 0 && info.size == app.size(), "what the file says");
+  CHECK(info.crc32 == wsl::fwCrc32(app.data(), app.size()), "its crc");
+  CHECK(memcmp(info.hash, &app[app.size() - 32], 32) == 0, "its hash is the one at its end");
+
+  // A complete flash image holds the same program at 0x10000.
+  const std::vector<uint8_t> whole = fake::makeFlashImage(app);
+  wsl::FwFileInfo w;
+  CHECK(wsl::fwScanImage(whole.data(), whole.size(), w), "a complete flash image was turned down: %u", w.why);
+  CHECK(w.start == 0x10000 && w.size == info.size && w.crc32 == info.crc32 && w.version == 5, "the program inside it");
+
+  // Something after the program does no harm.
+  std::vector<uint8_t> padded = app;
+  padded.resize(app.size() + 5000, 0xFF);
+  CHECK(wsl::fwScanImage(padded.data(), padded.size(), w) && w.size == app.size(), "padding after the program");
+
+  // Files that must be turned down, each for its own reason.
+  auto why = [](const std::vector<uint8_t>& f) {
+    wsl::FwFileInfo i;
+    const bool ok = wsl::fwScanImage(f.data(), f.size(), i);
+    CHECK(ok == (i.why == wsl::FW_FILE_OK), "result and reason disagree");
+    return i.why;
+  };
+  std::mt19937 rng(5);
+  std::vector<uint8_t> junk(200000);
+  for (auto& b : junk) b = (uint8_t)rng();
+  CHECK(why(junk) == wsl::FW_FILE_NOT_FIRMWARE, "random bytes");
+  CHECK(why(std::vector<uint8_t>()) == wsl::FW_FILE_NOT_FIRMWARE, "an empty file");
+  CHECK(why(std::vector<uint8_t>(10, 0xE9)) == wsl::FW_FILE_NOT_FIRMWARE, "ten bytes");
+  CHECK(why(fake::makeImage(WSL_CHIP_OTHER, 5, 300000, 1)) == wsl::FW_FILE_OTHER_CHIP, "firmware for the Tab5's chip");
+  CHECK(why(fake::makeImage(WSL_CHIP_C3, 5, 300000, 1, wsl::FW_ROLE_WIRED, false)) == wsl::FW_FILE_NO_TAG, "no tag");
+  CHECK(why(fake::makeImage(WSL_CHIP_C3, 5, 300000, 1, wsl::FW_ROLE_REMOTE)) == wsl::FW_FILE_REMOTE, "remote node firmware");
+  for (size_t cut : {(size_t)1, (size_t)32, (size_t)33, app.size() / 2, app.size() - 100}) {
+    std::vector<uint8_t> shortFile(app.begin(), app.end() - cut);
+    CHECK(why(shortFile) == wsl::FW_FILE_DAMAGED || why(shortFile) == wsl::FW_FILE_NOT_FIRMWARE, "cut short by %u",
+          (unsigned)cut);
+  }
+  int caught = 0, tried = 0;
+  for (size_t at = 0; at < app.size(); at += 997) {   // one wrong bit anywhere
+    std::vector<uint8_t> bad = app;
+    bad[at] ^= 0x04;
+    tried++;
+    caught += why(bad) != wsl::FW_FILE_OK;
+  }
+  CHECK(caught == tried, "a damaged file passed: %d of %d caught", caught, tried);
+  // Files that are sound, but carry a tag that rules them out.
+  // (Puts the tag in, and the checksum and the hash right again, so that only the tag is wrong.)
+  auto withTag = [](std::vector<uint8_t> f, const wsl::FwTag& t) {
+    memcpy(&f[32 + 600], &t, sizeof(t));
+    const size_t body = f.size() - 32;
+    uint8_t sum = 0xEF;
+    size_t pos = 24;
+    for (int sgm = 0; sgm < 3; sgm++) {
+      const uint32_t l = wsl::fwLe32(&f[pos + 4]);
+      pos += 8;
+      for (uint32_t i = 0; i < l; i++) sum ^= f[pos + i];
+      pos += l;
+    }
+    f[body - 1] = sum;
+    wsl::Sha256 sha;
+    sha.add(f.data(), body);
+    sha.finish(&f[body]);
+    return f;
+  };
+  // A tag for one chip in firmware for another.
+  {
+    const std::vector<uint8_t> bare = fake::makeImage(WSL_CHIP_C6, 5, 300000, 1, wsl::FW_ROLE_WIRED, false);
+    const std::vector<uint8_t> mixed = withTag(bare, wsl::fwMakeTag(5, WSL_CHIP_C3, wsl::FW_ROLE_WIRED));
+    CHECK(why(mixed) == wsl::FW_FILE_MIXED_UP, "tag and header name different chips: %u", why(mixed));
+  }
+  // Node firmware that talks to the Tab5 in another way than this one does.
+  for (int d : {+1, -1}) {
+    wsl::FwTag t = wsl::fwMakeTag(9, WSL_CHIP_C3, wsl::FW_ROLE_WIRED);
+    t.proto = (uint8_t)(WSL_PROTO_VERSION + d);
+    t.crc = wsl_crc8((const uint8_t*)&t, sizeof(t) - 1);
+    const uint8_t got = why(withTag(app, t));
+    CHECK(got == (d > 0 ? wsl::FW_FILE_TOO_NEW : wsl::FW_FILE_TOO_OLD), "protocol %+d: turned down as %u", d, got);
+  }
+  CHECK(why(withTag(app, wsl::fwMakeTag(9, WSL_CHIP_C3, wsl::FW_ROLE_WIRED))) == wsl::FW_FILE_OK, "a tag put in afterwards");
+}
+
+static void testFirmwareIdentity() {
+  const uint8_t P1 = 6, P2 = 7, Q1 = 10, Q2 = 8;   // two pairs of pins
+  const uint32_t A = 0x1111aaaa, B = 0x2222bbbb, C = 0x3333cccc, D = 0x4444dddd;   // fingerprints: one for each build
+  enum How { USB, UPDATE, TRIAL };   // how the running firmware got there; TRIAL: as an update, not yet told to stay
+  // What the node does at every start.
+  const auto boot = [](wsl::NodeStore& s, uint8_t id, uint8_t sda, uint8_t scl, uint32_t fp, How how) {
+    const wsl::NodeIdent me = wsl::identBoot(s, id, sda, scl, fp, how == USB);
+    if (how != TRIAL) wsl::identSettle(s, fp);
+    return me;
+  };
+  // ...and a whole update that goes well: the old firmware's last act, then the new one.
+  const auto update = [&](wsl::NodeStore& s, const wsl::NodeIdent& before, uint8_t id, uint8_t sda, uint8_t scl, uint32_t fp) {
+    wsl::identCarry(s, before);
+    const wsl::NodeIdent me = boot(s, id, sda, scl, fp, TRIAL);
+    wsl::identSettle(s, fp);   // told to stay
+    return me;
+  };
+
+  // Fresh from a USB flash: what the firmware was built for.
+  {
+    wsl::NodeStore s;
+    wsl::NodeIdent me = boot(s, 3, P1, P2, A, USB);
+    CHECK(me.id == 3 && me.sda == P1 && me.scl == P2, "a fresh node is what it was built as");
+    CHECK(s.hasUsb && s.usbId == 3 && s.hasFp && s.fp == A && !s.hasId && !s.keep, "and remembers that");
+    const wsl::NodeStore was = s;
+    me = boot(s, 3, P1, P2, A, USB);
+    const bool same = was.hasId == s.hasId && was.id == s.id && was.hasUsb == s.hasUsb && was.usbId == s.usbId &&
+                      was.hasPins == s.hasPins && was.sda == s.sda && was.scl == s.scl && was.hasFp == s.hasFp &&
+                      was.fp == s.fp && was.keep == s.keep;
+    CHECK(me.id == 3 && same, "the next start changes nothing in its settings");
+  }
+  // Coming from version 3, whose settings held the number it was built for and perhaps one from the console.
+  {
+    wsl::NodeStore s;
+    s.hasUsb = true;
+    s.usbId = 3;
+    s.hasId = true;
+    s.id = 5;
+    CHECK(boot(s, 3, Q1, Q2, A, USB).id == 5, "version 3's console id, same build number");
+    wsl::NodeStore s2;
+    s2.hasUsb = true;
+    s2.usbId = 3;
+    s2.hasId = true;
+    s2.id = 5;
+    const wsl::NodeIdent me = boot(s2, 2, Q1, Q2, A, USB);
+    CHECK(me.id == 2 && me.sda == Q1 && !s2.hasId, "version 3's console id, firmware for another number");
+  }
+  // An id set from the console sticks, until firmware built for another id is flashed over USB.
+  {
+    wsl::NodeStore s;
+    boot(s, 3, P1, P2, A, USB);
+    s.hasId = true;
+    s.id = 5;   // "id 5" on the console
+    CHECK(boot(s, 3, P1, P2, A, USB).id == 5, "console id");
+    CHECK(boot(s, 3, P1, P2, A, USB).id == 5, "console id, next start");
+    CHECK(boot(s, 3, P1, P2, B, USB).id == 5, "console id, after another build for the same number over USB");
+    CHECK(boot(s, 2, P1, P2, C, USB).id == 2 && !s.hasId, "firmware built for another id, flashed over USB");
+  }
+  // An update from the Tab5: the file was built as node 0 with other pins, the node stays 5 on its own.
+  {
+    wsl::NodeStore s;
+    boot(s, 3, P1, P2, A, USB);
+    s.hasId = true;
+    s.id = 5;
+    const wsl::NodeIdent before = boot(s, 3, P1, P2, A, USB);
+    wsl::identCarry(s, before);                                // old firmware, about to restart
+    wsl::NodeIdent me = boot(s, 0, Q1, Q2, B, TRIAL);          // new firmware, on trial
+    CHECK(me.id == 5 && me.sda == P1 && me.scl == P2, "an update changed who the node is: %u %u %u", me.id, me.sda, me.scl);
+    CHECK(s.keep, "still on trial");
+    me = boot(s, 0, Q1, Q2, B, TRIAL);                         // (looked at again during the trial)
+    CHECK(me.id == 5 && s.keep, "a second look during the trial");
+    wsl::identSettle(s, B);                                    // told to stay
+    CHECK(!s.keep, "settled");
+    me = boot(s, 0, Q1, Q2, B, UPDATE);                        // every start after that
+    CHECK(me.id == 5 && me.sda == P1 && me.scl == P2, "and at the next start: %u %u %u", me.id, me.sda, me.scl);
+    me = update(s, me, 7, P1, P2, C);                          // a second update, built differently again
+    CHECK(me.id == 5 && me.sda == P1 && me.scl == P2, "a second update");
+    // Then somebody flashes a build for node 2 over USB: that is meant.
+    me = boot(s, 2, P1, P2, D, USB);
+    CHECK(me.id == 2 && me.sda == P1 && me.scl == P2, "USB flash after updates: %u", me.id);
+    // ...and one for the other wiring.
+    me = boot(s, 2, Q1, Q2, A, USB);
+    CHECK(me.id == 2 && me.sda == Q1 && me.scl == Q2, "USB flash for other pins");
+  }
+  // Node 3 takes an update built as node 0 for the other pins, and stays node 3. After that a USB
+  // flash means what it says again - whichever build it is, the very one that came as the update included.
+  for (uint32_t usbBuild : {B, C}) {
+    wsl::NodeStore s;
+    wsl::NodeIdent me = boot(s, 3, Q1, Q2, A, USB);
+    me = update(s, me, 0, P1, P2, B);
+    CHECK(me.id == 3 && me.sda == Q1 && me.scl == Q2, "node 3 after an update built as node 0: %u", me.id);
+    me = boot(s, 0, P1, P2, B, UPDATE);
+    CHECK(me.id == 3 && me.sda == Q1, "and at its next start: %u", me.id);
+    me = boot(s, 0, P1, P2, usbBuild, USB);
+    CHECK(me.id == 0 && me.sda == P1 && me.scl == P2, "USB flash of %s after an update: node %u, pins %u %u",
+          usbBuild == B ? "the same build" : "another build", me.id, me.sda, me.scl);
+    me = boot(s, 0, P1, P2, usbBuild, USB);
+    CHECK(me.id == 0 && me.sda == P1, "and stays that way");
+  }
+  // A flashing tool that writes the program only, and leaves the chip's record saying "came as an update":
+  // the fingerprint gives it away.
+  {
+    wsl::NodeStore s;
+    wsl::NodeIdent me = boot(s, 3, Q1, Q2, A, USB);
+    me = update(s, me, 0, P1, P2, B);
+    me = update(s, me, 0, P1, P2, C);
+    me = boot(s, 1, P1, P2, D, UPDATE);
+    CHECK(me.id == 1 && me.sda == P1, "program-only flash: node %u, sda %u", me.id, me.sda);
+    CHECK(boot(s, 1, P1, P2, D, UPDATE).id == 1, "program-only flash, next start");
+  }
+  // New firmware that fails its trial: the old one comes back as the node it was.
+  {
+    wsl::NodeStore s;
+    boot(s, 3, P1, P2, A, USB);
+    s.hasId = true;
+    s.id = 5;
+    const wsl::NodeIdent before = boot(s, 3, P1, P2, A, USB);
+    wsl::identCarry(s, before);
+    boot(s, 0, Q1, Q2, B, TRIAL);                            // new firmware starts, is never told to stay
+    wsl::NodeIdent me = boot(s, 3, P1, P2, A, USB);          // old firmware again
+    CHECK(me.id == 5 && me.sda == P1 && me.scl == P2 && !s.keep && s.fp == A, "after falling back: %u", me.id);
+    me = boot(s, 3, P1, P2, A, USB);
+    CHECK(me.id == 5, "and at the next start");
+  }
+  // The same, where the old firmware had itself come as an update.
+  {
+    wsl::NodeStore s;
+    wsl::NodeIdent me = boot(s, 3, Q1, Q2, A, USB);
+    me = update(s, me, 0, P1, P2, B);
+    wsl::identCarry(s, me);
+    boot(s, 7, P1, P2, C, TRIAL);
+    me = boot(s, 0, P1, P2, B, UPDATE);
+    CHECK(me.id == 3 && me.sda == Q1 && !s.keep && s.fp == B, "falling back to firmware that was an update: %u", me.id);
+    CHECK(boot(s, 0, P1, P2, B, UPDATE).id == 3, "and at the next start");
+  }
+  // Power lost after the note was written but before the new firmware was made the one to start.
+  {
+    wsl::NodeStore s;
+    const wsl::NodeIdent before = boot(s, 3, P1, P2, A, USB);
+    wsl::identCarry(s, before);
+    const wsl::NodeIdent me = boot(s, 3, P1, P2, A, USB);
+    CHECK(me.id == 3 && !s.keep, "power lost at the last moment");
+  }
+  // Power lost after new firmware was told to stay, before it had noted that in its settings.
+  {
+    wsl::NodeStore s;
+    const wsl::NodeIdent before = boot(s, 3, P1, P2, A, USB);
+    wsl::identCarry(s, before);
+    boot(s, 0, Q1, Q2, B, TRIAL);
+    const wsl::NodeIdent me = boot(s, 0, Q1, Q2, B, UPDATE);   // starts again, no longer on trial
+    CHECK(me.id == 3 && me.sda == P1 && !s.keep && s.fp == B, "power lost just after being kept: %u", me.id);
+    CHECK(boot(s, 0, Q1, Q2, B, UPDATE).id == 3, "and at the start after that");
+  }
+  // Flashed over USB while an update was still on trial: the USB flash is what counts.
+  {
+    wsl::NodeStore s;
+    const wsl::NodeIdent before = boot(s, 3, P1, P2, A, USB);
+    wsl::identCarry(s, before);
+    boot(s, 0, Q1, Q2, B, TRIAL);
+    const wsl::NodeIdent me = boot(s, 2, Q1, Q2, C, USB);
+    CHECK(me.id == 2 && me.sda == Q1 && !s.keep, "USB flash during a trial: node %u, sda %u", me.id, me.sda);
+  }
+}
+
+static void testFirmwareUpdate() {
+  const std::vector<uint8_t> v4 = fake::makeImage(WSL_CHIP_C3, 4, 420000, 11);
+  const std::vector<uint8_t> v5 = fake::makeImage(WSL_CHIP_C3, 5, 431000, 12);
+  wsl::FwFileInfo f5;
+  wsl::fwScanImage(v5.data(), v5.size(), f5);
+
+  struct Case {
+    const char* name;
+    uint32_t maxHz;
+    double loss;
+    uint32_t wantHz;
+  };
+  const Case cases[] = {
+      {"clean wiring", 400000, 0, 400000},
+      {"wiring good for 200 kHz", 200000, 0, 200000},
+      {"wiring good for 100 kHz only", 100000, 0, 100000},
+      {"one exchange in 50 lost", 400000, 0.02, 400000},
+      {"one exchange in 12 lost", 400000, 0.08, 0},
+  };
+  for (const Case& c : cases) {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[3] = &node;
+    bus.maxHz = c.maxHz;
+    bus.loss = c.loss;
+    uint32_t now = 5000;
+    wsl::FwSender s;
+    s.start(3, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    const uint32_t t0 = now;
+    runUpdate(s, bus, now);
+    CHECK(s.ok(), "%s: failed, why %u (node error %u) at %u of %u", c.name, s.why, s.nodeError, s.sent, s.size);
+    CHECK(node.running == 1 && node.version == 5 && node.slotImage[1] == v5, "%s: the node does not run what was sent", c.name);
+    CHECK(node.slotImage[0] == v4, "%s: the old firmware was touched", c.name);
+    CHECK(!node.trial && node.restarts == 1, "%s: trial %d, restarts %d", c.name, node.trial, node.restarts);
+    CHECK(bus.hz == wsl::FwSender::NORMAL_HZ, "%s: the bus was left at %u Hz", c.name, bus.hz);
+    if (c.wantHz) CHECK(s.hz == wsl::FwSender::NORMAL_HZ, "%s: sender still reports %u Hz", c.name, s.hz);
+    printf("firmware  %-30s ok: %u pieces, %u repeats, %.0f s of bus time\n", c.name, (f5.size + 239) / 240, s.errors,
+           bus.wireMs / 1000);
+    (void)t0;
+  }
+
+  // The speed it settles on. (Looked at half-way, since the bus goes back to normal at the end.)
+  for (const Case& c : cases) {
+    if (!c.wantHz) continue;
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    bus.maxHz = c.maxHz;
+    bus.loss = c.loss;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && s.sent < f5.size / 2) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    CHECK(s.hz == c.wantHz && bus.hz == c.wantHz, "%s: sending at %u Hz, expected %u", c.name, s.hz, c.wantHz);
+  }
+
+  // The same firmware again ("send it anyway"): the slot changes, so it counts.
+  {
+    fake::Node node(WSL_CHIP_C3, v5);
+    fake::Bus bus;
+    bus.nodes[1] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(1, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.running == 1, "sending the firmware it already runs: why %u", s.why);
+    // And a second update lands in the first slot again.
+    wsl::FwFileInfo f4;
+    wsl::fwScanImage(v4.data(), v4.size(), f4);
+    s.start(1, v4.data(), f4.size, f4.crc32, f4.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.running == 0 && node.version == 4, "a second update: why %u", s.why);
+  }
+
+  // Firmware for another board: refused before anything is erased.
+  {
+    const std::vector<uint8_t> c6 = fake::makeImage(WSL_CHIP_C6, 5, 300000, 13);
+    wsl::FwFileInfo f;
+    wsl::fwScanImage(c6.data(), c6.size(), f);
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, c6.data(), f.size, f.crc32, f.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(!s.ok() && s.why == wsl::FW_WHY_REFUSED && s.nodeError == WSL_FW_ERR_CHIP, "wrong board: why %u, error %u", s.why,
+          s.nodeError);
+    CHECK(node.begins == 0 && node.restarts == 0 && !node.rx->busy() && node.version == 4, "wrong board: the node was disturbed");
+  }
+  // Too big for the node's spare slot.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    node.room = node.rx->room = 400000;
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_REFUSED && s.nodeError == WSL_FW_ERR_SIZE && node.begins == 0, "too big: why %u, error %u", s.why,
+          s.nodeError);
+  }
+  // A node whose firmware predates all this, and an empty address.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    node.canUpdate = false;
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_SILENT && now < 12000, "old node: why %u after %u ms", s.why, now);
+    s.start(6, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_SILENT, "nobody there: why %u", s.why);
+  }
+  // What arrives is not what was sent (here: the Tab5 names the wrong checksum).
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32 ^ 1, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_REFUSED && s.nodeError == WSL_FW_ERR_CRC, "bad checksum: why %u, error %u", s.why, s.nodeError);
+    for (int i = 0; i < 3000; i++) bus.tick(++now);   // told to give up, it restarts
+    CHECK(node.running == 0 && node.version == 4 && node.restarts == 1 && !node.rx->busy(), "bad checksum: the node is not back at work");
+  }
+  // Something that is not firmware at all, sent anyway: the node's own check stops it.
+  {
+    std::vector<uint8_t> junk(300000, 0x55);
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, junk.data(), (uint32_t)junk.size(), wsl::fwCrc32(junk.data(), junk.size()), WSL_CHIP_C3, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_REFUSED && s.nodeError == WSL_FW_ERR_IMAGE && node.running == 0, "junk: why %u, error %u", s.why,
+          s.nodeError);
+  }
+  // Flash that will not take it.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    node.flashBroken = true;
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_REFUSED && s.nodeError == WSL_FW_ERR_WRITE, "broken flash: why %u, error %u", s.why, s.nodeError);
+  }
+  // New firmware that cannot use the bus: the node falls back by itself, and the Tab5 says so.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    node.nextFirmwareDead = true;
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_OLD, "dead firmware: why %u", s.why);
+    CHECK(node.running == 0 && node.version == 4 && !node.dead && node.restarts == 2, "dead firmware: the node did not fall back");
+    // It is as good as before: the next update goes through.
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.version == 5, "an update after a fall-back: why %u", s.why);
+  }
+  // Stopped half-way by the user: the node restarts into what it had.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && s.sent < f5.size / 2) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    s.stop(bus);
+    CHECK(!s.running() && s.why == wsl::FW_WHY_STOPPED && bus.hz == wsl::FwSender::NORMAL_HZ, "stop: why %u", s.why);
+    for (int i = 0; i < 3000; i++) bus.tick(++now);
+    CHECK(node.restarts == 1 && node.running == 0 && node.version == 4 && !node.rx->busy(), "stop: restarts %d", node.restarts);
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.version == 5, "an update after a stop: why %u", s.why);
+  }
+  // The Tab5 disappears half-way: after ten seconds the node goes back to work.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && s.sent < f5.size / 3) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    CHECK(node.rx->busy(), "half-way: the node should be taking firmware");
+    for (int i = 0; i < 9000; i++) bus.tick(++now);
+    CHECK(node.restarts == 0, "left alone: gave up too soon");
+    for (int i = 0; i < 4000; i++) bus.tick(++now);
+    CHECK(node.restarts == 1 && node.version == 4 && !node.rx->busy(), "left alone: restarts %d", node.restarts);
+  }
+  // Stopped while the node is off the bus making room: it cannot hear that. It
+  // gives up by itself after a while...
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && !(node.begins && !node.up)) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    s.stop(bus);
+    CHECK(s.why == wsl::FW_WHY_STOPPED, "stop while making room: why %u", s.why);
+    for (int i = 0; i < 9000; i++) bus.tick(++now);
+    CHECK(node.rx->busy() && node.restarts == 0, "stop while making room: the node heard a stop it could not have heard");
+    for (int i = 0; i < 6000; i++) bus.tick(++now);
+    CHECK(!node.rx->busy() && node.restarts == 1 && node.version == 4, "stop while making room: restarts %d", node.restarts);
+  }
+  // ...and "try again" straight away finds it, wherever it has got to.
+  for (int wait : {0, 1500, 4000}) {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && !(node.begins && !node.up)) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    s.stop(bus);
+    for (int i = 0; i < wait; i++) bus.tick(++now);
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.version == 5, "trying again %d ms after a stop: why %u, error %u", wait, s.why, s.nodeError);
+  }
+  // Stopped half-way, and tried again at once: the node is restarting, and gets the time for it.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    node.bootMs = 4000;
+    fake::Bus bus;
+    bus.nodes[5] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(5, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && s.sent < f5.size / 2) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    s.stop(bus);
+    s.start(5, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.version == 5 && node.restarts == 2, "trying again while it restarts: why %u", s.why);
+  }
+  // Being asked is not being told to stay. New firmware whose "stay" never arrives goes back
+  // to the old one, however often it was asked how it is doing...
+  {
+    struct NoKeepBus : fake::Bus {
+      int dropped = 0;
+      bool send(uint8_t node, const uint8_t* f, size_t n) override {
+        if (n == 2 && f[0] == WSL_CMD_FW_KEEP) {
+          dropped++;
+          return true;
+        }
+        return fake::Bus::send(node, f, n);
+      }
+    };
+    fake::Node node(WSL_CHIP_C3, v4);
+    NoKeepBus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_OLD && bus.dropped > 20, "never told to stay: why %u after %d tries", s.why, bus.dropped);
+    CHECK(node.running == 0 && node.version == 4 && node.restarts == 2 && !node.trial, "never told to stay: runs version %u",
+          node.version);
+  }
+  // ...and so does firmware that hears the bus but cannot make itself heard on it.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    node.nextFirmwareMute = true;
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.why == wsl::FW_WHY_OLD, "mute firmware: why %u", s.why);
+    CHECK(node.running == 0 && node.version == 4 && node.restarts == 2, "mute firmware: the node did not fall back");
+  }
+  // The Tab5 is gone before it could say "stay", and comes back with the next update
+  // while the trial is still on: the firmware is told to stay first, then takes the new one.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && !(node.trial && node.up)) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    CHECK(node.trial && node.version == 5, "the new firmware should be up, on trial");
+    wsl::FwFileInfo f4;
+    wsl::fwScanImage(v4.data(), v4.size(), f4);
+    s.start(0, v4.data(), f4.size, f4.crc32, f4.chip, now);
+    runUpdate(s, bus, now);
+    CHECK(s.ok() && node.version == 4 && node.running == 0 && node.restarts == 2 && !node.trial,
+          "an update for a node on trial: why %u, restarts %d", s.why, node.restarts);
+  }
+  // The node loses power half-way: the Tab5 notices rather than waiting for ever.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    fake::Bus bus;
+    bus.nodes[0] = &node;
+    uint32_t now = 0;
+    wsl::FwSender s;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && s.sent < f5.size / 3) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    bus.nodes[0] = nullptr;
+    const uint32_t t0 = now;
+    runUpdate(s, bus, now);
+    CHECK(!s.ok() && s.why == wsl::FW_WHY_LINK && now - t0 < 12000, "node gone: why %u after %u ms", s.why, now - t0);
+    // ...or it restarts (a brown-out) and is there again, with nothing of the update left.
+    fake::Node again(WSL_CHIP_C3, v4);
+    bus.nodes[0] = &again;
+    s.start(0, v5.data(), f5.size, f5.crc32, f5.chip, now);
+    while (s.running() && s.sent < f5.size / 3) {
+      now++;
+      bus.tick(now);
+      s.step(bus, now);
+    }
+    again.wantRestart = true;
+    runUpdate(s, bus, now);
+    CHECK(!s.ok() && s.why == wsl::FW_WHY_RESTARTED, "node restarted: why %u", s.why);
+  }
+
+  // The receiver on its own: only the piece it is waiting for gets in.
+  {
+    fake::Node node(WSL_CHIP_C3, v4);
+    uint32_t now = 0;
+    WslFwBegin b = {f5.size, f5.crc32, WSL_CHIP_C3, 0};
+    node.rx->begin(b, now);
+    for (int i = 0; i < 3000; i++) node.tick(++now);
+    WslFwResp r = {};
+    node.rx->status(r, now);
+    CHECK(r.state == WSL_FW_RECEIVING && r.offset == 0, "receiver: state %u", r.state);
+    auto piece = [&](uint32_t off, uint32_t n, bool spoil) {
+      uint8_t f[WSL_FW_FRAME_MAX];
+      f[0] = WSL_CMD_FW_DATA;
+      f[1] = (uint8_t)off;
+      f[2] = (uint8_t)(off >> 8);
+      f[3] = (uint8_t)(off >> 16);
+      memcpy(f + 4, &v5[off], n);
+      const uint16_t c = wsl::fwCrc16(f, 4 + n);
+      f[4 + n] = (uint8_t)c;
+      f[5 + n] = (uint8_t)(c >> 8);
+      if (spoil) f[20] ^= 1;
+      node.rx->data(f, (int)(6 + n), now);
+      node.tick(++now);
+      WslFwResp s = {};
+      node.rx->status(s, now);
+      return s.offset;
+    };
+    CHECK(piece(240, 240, false) == 0, "receiver: took a piece from further on");
+    CHECK(piece(0, 240, true) == 0, "receiver: took a damaged piece");
+    CHECK(piece(0, 240, false) == 240, "receiver: refused the right piece");
+    CHECK(piece(0, 240, false) == 240, "receiver: took the same piece twice");
+    CHECK(piece(240, 100, false) == 340, "receiver: refused a short piece");
+    CHECK(piece(340, 240, false) == 580, "receiver: refused the piece after a short one");
+    node.rx->end(now);   // too early: not everything is there
+    node.tick(++now);
+    node.rx->status(r, now);
+    CHECK(r.state == WSL_FW_RECEIVING, "receiver: accepted the end before it had everything");
+    CHECK(piece(f5.size - 100, 240, false) == 580, "receiver: took a piece that runs past the end");
+  }
+}
+
+// What the Tab5 would make of a firmware file.
+static int describeFiles(int argc, char** argv) {
+  static const char* const WHY[] = {"usable",          "not ESP32 firmware",        "for a chip no node uses",
+                                    "damaged",         "no node tag",               "for a remote node",
+                                    "tag and header disagree", "needs newer Tab5 firmware", "too old for this Tab5 firmware"};
+  static const char* const CHIP[] = {"?", "ESP32-C3", "ESP32-S3", "ESP32-C6"};
+  int bad = 0;
+  for (int i = 1; i < argc; i++) {
+    FILE* f = fopen(argv[i], "rb");
+    if (!f) {
+      printf("%s: cannot be opened\n", argv[i]);
+      bad++;
+      continue;
+    }
+    std::vector<uint8_t> d;
+    uint8_t buf[65536];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) d.insert(d.end(), buf, buf + n);
+    fclose(f);
+    wsl::FwFileInfo info;
+    wsl::fwScanImage(d.data(), d.size(), info);
+    printf("%s: %s", argv[i], WHY[info.why]);
+    if (info.chip) printf(", %s", CHIP[info.chip & 3]);
+    if (info.version) printf(", version %u", info.version);
+    if (info.size)
+      printf(", program at 0x%X, %u bytes, hash %02x%02x%02x%02x", (unsigned)info.start, (unsigned)info.size, info.hash[0],
+             info.hash[1], info.hash[2], info.hash[3]);
+    printf("\n");
+    bad += !info.ok();
+  }
+  return bad ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+  if (argc > 1) return describeFiles(argc, argv);
   testFrames();
   testNmea();
   testNmeaDense();
@@ -763,6 +1495,9 @@ int main() {
   testBle();
   testMap();
   testProto();
+  testFirmwareFiles();
+  testFirmwareIdentity();
+  testFirmwareUpdate();
   printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);
   return failures ? 1 : 0;
 }

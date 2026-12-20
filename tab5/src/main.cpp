@@ -1,17 +1,20 @@
 // WiFi Source Locator - M5Stack Tab5 firmware.
 //
 // Polls the XIAO sensor nodes over I2C on Port A (Grove: SDA=G53, SCL=G54),
-// reads an optional GPS receiver, feeds both to the app, draws the UI and
-// logs each hunt to the microSD card if there is one. All the interesting
-// logic lives in app.cpp and ../common.
+// reads an optional GPS receiver, feeds both to the app, draws the UI, logs
+// each hunt to the microSD card if there is one, and sends the nodes new
+// firmware found on that card. All the interesting logic lives in app.cpp and
+// ../common.
 #include <M5Unified.h>
 #include <Preferences.h>
 #include <Wire.h>
 #include <dirent.h>
 #include <driver/gpio.h>
 #include <driver/sdmmc_host.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
+#include <fcntl.h>
 #include <sd_pwr_ctrl_by_on_chip_ldo.h>
 #include <sdmmc_cmd.h>
 #include <strings.h>
@@ -21,6 +24,10 @@
 #include "app.h"
 
 static constexpr uint32_t I2C_FREQ = 100000;   // several nodes on Grove cables: keep it gentle
+static constexpr uint16_t I2C_TIMEOUT_MS = 20;
+// A piece of new firmware for a node is a frame of 246 bytes: 22 ms on the wire
+// at 100 kHz, where every other exchange is over in a millisecond or two.
+static constexpr uint16_t I2C_TIMEOUT_FW_MS = 100;
 
 static app::App A;
 static M5Canvas canvas(&M5.Display);
@@ -209,6 +216,25 @@ static uint8_t busProbe(uint8_t addr) {
   return Wire.endTransmission(true);
 }
 
+// The bus as wsl::FwSender wants it, for sending a node new firmware.
+struct NodeBus : wsl::FwBus {
+  bool send(uint8_t node, const uint8_t* frame, size_t n) override {
+    Wire.beginTransmission((uint8_t)(WSL_I2C_BASE + node));
+    Wire.write(frame, n);
+    return Wire.endTransmission(true) == 0;
+  }
+  bool status(uint8_t node, WslFwResp& r) override {   // (a stumble here is the sender's to count, not the node's)
+    const uint8_t cmd[1] = {WSL_CMD_FW_STATUS};
+    if (!busWrite(node, cmd, 1)) return false;
+    delay(2);
+    if (busRead(node, cmd[0], r)) return true;
+    delay(3);
+    return busRead(node, cmd[0], r);
+  }
+  void speed(uint32_t hz) override { Wire.setClock(hz); }
+};
+static NodeBus nodeBus;
+
 static int relayNode() {
   for (int i = 0; i < WSL_MAX_WIRED; i++)
     if (A.nodes[i].present) return i;
@@ -278,6 +304,14 @@ static void discover(uint32_t now) {
       n.fails = 0;
       app::nodePresence(A, i, true, st.chip, now);
       n.caps = st.flags;
+      // Which firmware it runs: asked of nodes new enough to know the question,
+      // until they have said. (New firmware on trial is told to stay here if the
+      // update that brought it is no longer around to do so.)
+      WslFwResp fr;
+      if ((n.caps & WSL_FLAG_CAN_UPDATE) && !n.fwKnown && nodeBus.status(i, fr)) {
+        const uint8_t say[1] = {app::nodeFirmware(A, i, fr)};
+        if (say[0]) busWrite(i, say, 1);
+      }
       // On the wrong radio (the Tab5 restarted, say): it changes over as soon as it has its orders.
       if (app::nodeCanBle(n) && app::nodeInBle(n) != (A.radio == app::RADIO_BLE)) changing = true;
     } else if (n.present && ++n.fails >= 3) {
@@ -624,6 +658,82 @@ static int sdLastFileNo(const char* dir) {
   return last;
 }
 
+// ---------------------------------------------------------------- node firmware on the card
+//
+// Whenever a card goes in, the SD task looks through its top level and its wsl
+// folder for .bin files, checks each one from end to end (wsl::fwScanImage) and
+// keeps the newest node firmware for each kind of board in memory - the files
+// are a megabyte or so, and the Tab5 has 32 MB to spare. The loop collects the
+// result and tells the app. From then on the card itself is not needed.
+
+struct FwSet {              // what one reading of the card found
+  app::FwCard card;
+  uint8_t* buf[4] = {};     // the memory behind card.chip[k].data
+};
+static QueueHandle_t fwSetQ;   // SD task -> loop, one deep: the latest reading
+static constexpr long FW_FILE_MIN = 0x10000, FW_FILE_MAX = 0x410000;   // nothing smaller or larger is node firmware
+
+static void fwSetFree(FwSet* s) {
+  if (!s) return;
+  for (uint8_t* b : s->buf) heap_caps_free(b);
+  delete s;
+}
+
+static void fwPublish(FwSet* s) {
+  FwSet* old;
+  if (xQueueReceive(fwSetQ, &old, 0) == pdTRUE) fwSetFree(old);   // never collected: superseded
+  if (xQueueSend(fwSetQ, &s, 0) != pdTRUE) fwSetFree(s);
+}
+
+static void fwScanDir(FwSet& set, const char* dir, int& budget) {
+  static char path[300];
+  DIR* d = opendir(dir);
+  if (!d) return;
+  while (budget > 0) {
+    const dirent* e = readdir(d);
+    if (!e) break;
+    const size_t len = strlen(e->d_name);
+    if (e->d_type == DT_DIR || e->d_name[0] == '.' || len < 5 || strcasecmp(e->d_name + len - 4, ".bin") != 0) continue;
+    snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < FW_FILE_MIN || st.st_size > FW_FILE_MAX) continue;
+    budget--;
+    // Aligned, and a whole number of sectors long: the card can then be read straight into it.
+    const size_t size = (size_t)st.st_size;
+    uint8_t* buf = (uint8_t*)heap_caps_aligned_alloc(64, (size + 511) & ~(size_t)511, MALLOC_CAP_SPIRAM);
+    if (!buf) continue;
+    size_t got = 0;
+    const int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+      while (got < size) {
+        const ssize_t n = read(fd, buf + got, std::min(size - got, (size_t)32768));
+        if (n <= 0) break;
+        got += (size_t)n;
+      }
+      close(fd);
+    }
+    wsl::FwFileInfo info;
+    if (got == size) wsl::fwScanImage(buf, size, info);
+    else info.why = wsl::FW_FILE_DAMAGED;   // could not be read to the end
+    if (app::fwCardAdd(set.card, e->d_name, info, buf + info.start)) {
+      heap_caps_free(set.buf[info.chip & 3]);   // an older file for the same kind of board
+      set.buf[info.chip & 3] = buf;
+    } else {
+      heap_caps_free(buf);
+    }
+    vTaskDelay(1);
+  }
+  closedir(d);
+}
+
+static void fwScanCard(const char* wslDir) {
+  FwSet* set = new FwSet;
+  int budget = 40;   // files looked into: a card full of other people's .bin files must not take all day
+  fwScanDir(*set, SD_MOUNT, budget);
+  fwScanDir(*set, wslDir, budget);
+  fwPublish(set);
+}
+
 static void sdTask(void*) {
   static LogMsg m;
   static char path[40];
@@ -664,6 +774,7 @@ static void sdTask(void*) {
       refusing = false;
       sdGen = sdGen + 1;   // before the state: whoever sees "ready" also sees the new number
       sdState = app::SD_READY;
+      fwScanCard(dir);     // any new firmware for the nodes on it?
       lastCheck = millis();
     }
 
@@ -730,6 +841,7 @@ static void sdTask(void*) {
         esp_vfs_fat_sdcard_unmount(SD_MOUNT, card);
         card = nullptr;
         sdState = app::SD_NONE;
+        fwPublish(new FwSet);   // and of the node firmware that was on it
         vTaskDelay(pdMS_TO_TICKS(1000));
       }
     }
@@ -885,21 +997,23 @@ void setup() {
 
   // Port A (Grove): 5 V out for the nodes, I2C master on SDA=G53 / SCL=G54.
   M5.Power.setExtOutput(true, m5::ext_PA);
-  Wire.setBufferSize(sizeof(WslDevResp) + 8);
+  Wire.setBufferSize(std::max(sizeof(WslDevResp), (size_t)WSL_FW_FRAME_MAX) + 8);
   Wire.begin((int)M5.Ex_I2C.getSDA(), (int)M5.Ex_I2C.getSCL(), I2C_FREQ);
-  Wire.setTimeOut(20);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
 
   prefs.begin("wsl", false);
   A.flip = SCREEN_FLIP;
   loadPrefs();
 
   logQ = xQueueCreate(24, sizeof(LogMsg));
+  fwSetQ = xQueueCreate(1, sizeof(FwSet*));
   xTaskCreatePinnedToCore(sdTask, "sd", 12288, nullptr, 1, nullptr, 0);
   setupScreen();   // last: starts the touch task
 }
 
 // How often each screen is redrawn when nobody is touching it.
 static uint32_t framePeriodMs() {
+  if (app::fwBusy(A)) return 400;   // a progress bar: the bus has better things to do than wait for the screen
   switch (A.screen) {
     case app::SCR_HUNT: return 50;
     case app::SCR_MAP: return 100;
@@ -913,13 +1027,39 @@ void loop() {
   static uint32_t statSince = 0, busUs = 0, frames = 0;
   uint32_t now = millis();
 
+  // What the SD task found on a card just put in (or that the card is gone).
+  // Not taken up while an update is running: that one is still reading the old files.
+  static FwSet* fwSet = nullptr;
+  FwSet* fwNext;
+  if (!app::fwBusy(A) && xQueueReceive(fwSetQ, &fwNext, 0) == pdTRUE) {
+    app::fwCard(A, fwNext->card);
+    fwSetFree(fwSet);
+    fwSet = fwNext;
+  }
+
   const uint32_t bus0 = micros();
   const bool trk = app::tracking(A);
   if (busStuck && now - busStuckAt >= 2000) busStuck = false;
   if (radioHoldUntil && (int32_t)(now - radioHoldUntil) >= 0) radioHoldUntil = 0;
   const bool busOk = !busStuck && !radioHoldUntil;
+  static bool fwWas = false;
+  const bool fwNow = app::fwBusy(A);
+  if (fwNow != fwWas) {   // an update begins or is over: its long frames need a longer leash
+    fwWas = fwNow;
+    Wire.setTimeOut(fwNow ? I2C_TIMEOUT_FW_MS : I2C_TIMEOUT_MS);
+    if (!fwNow) {
+      Wire.setClock(I2C_FREQ);
+      lastDiscover = now - 500;   // give a node that has just restarted half a second, then see who is there
+    }
+  }
   if (!busOk) {
     // wait it out
+  } else if (fwNow) {
+    // The bus belongs to the update: one node is sent its firmware, nobody else is talked to.
+    do {
+      app::fwStep(A, nodeBus, millis());
+      delay(1);
+    } while (app::fwBusy(A) && millis() - now < 50);
   } else if (now - lastDiscover >= 1000 || lastDiscover == 0) {
     lastDiscover = now;
     discover(now);
@@ -929,7 +1069,7 @@ void loop() {
     if (memcmp(&want, &sentMode, sizeof(want)) != 0) sendModeAll(now);
   }
 
-  if (busOk && !radioHoldUntil && now - lastPoll >= (trk ? 100u : 120u)) {   // (the hold may have just begun)
+  if (busOk && !fwNow && !radioHoldUntil && now - lastPoll >= (trk ? 100u : 120u)) {   // (the hold may have just begun)
     lastPoll = now;
     if (trk) pollTrack(now);
     else pollScan(now);

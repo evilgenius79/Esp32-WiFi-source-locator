@@ -10,6 +10,8 @@
 //
 // Wired build:  I2C slave on the XIAO's SDA/SCL pins (D4/D5), polled by the Tab5.
 //               Build with -DSAME_SIDE_WIRING to use D10/D8 instead (see below).
+//               It also takes new firmware from the Tab5 over those wires
+//               (see "New firmware" below, and wsl_fw.h).
 // Remote build (-DNODE_REMOTE=1): no wires; takes its orders from, and reports
 // to, a wired relay node over ESP-NOW.
 #include <Arduino.h>
@@ -18,11 +20,18 @@
 #include <Wire.h>
 #include <esp_log.h>
 #include <esp_now.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_random.h>
 #include <esp_wifi.h>
 
 #include "wsl_frame.h"
+#include "wsl_fw.h"
 #include "wsl_proto.h"
+
+// Goes up with every release. The Tab5 shows it, and offers a firmware file
+// from its SD card to the nodes that run something older.
+#define NODE_FW_VERSION 4
 
 #ifndef NODE_ID
 #define NODE_ID 0
@@ -58,6 +67,29 @@
 #define NODE_SCL_PIN SCL
 #endif
 
+#if CONFIG_IDF_TARGET_ESP32C3
+#define NODE_CHIP WSL_CHIP_C3
+#elif CONFIG_IDF_TARGET_ESP32S3
+#define NODE_CHIP WSL_CHIP_S3
+#elif CONFIG_IDF_TARGET_ESP32C6
+#define NODE_CHIP WSL_CHIP_C6
+#else
+#define NODE_CHIP WSL_CHIP_OTHER
+#endif
+
+// What the Tab5 looks for in a firmware file before it sends it to anybody:
+// the version, the board, and whether it is for a wired node at all.
+extern const wsl::FwTag wslFwTag;
+const wsl::FwTag wslFwTag __attribute__((used)) =
+    wsl::fwMakeTag(NODE_FW_VERSION, NODE_CHIP, NODE_REMOTE ? wsl::FW_ROLE_REMOTE : wsl::FW_ROLE_WIRED);
+
+// The version this firmware reports is read out of that tag as it sits in
+// flash - which is also what keeps the linker from dropping it as unused.
+static uint16_t fwVersionRunning() {
+  const volatile wsl::FwTag* t = &wslFwTag;
+  return t->version;
+}
+
 #define MAX_DEVICES   96
 #define DEV_STALE_MS  120000u
 #define MAX_CHANNEL   13
@@ -81,6 +113,7 @@ static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static Preferences prefs;
 
 static uint8_t nodeId = NODE_ID;          // 0..7 (remote nodes report as 8 + nodeId)
+static uint8_t sdaPin = NODE_SDA_PIN, sclPin = NODE_SCL_PIN;   // as built, unless carried across an update
 static volatile uint8_t curChannel = 1;   // 0 while listening for Bluetooth
 static bool bleMode = false;              // this start-up listens for Bluetooth LE, not WiFi
 static bool bleFailed = false;            // ...or would, had the Bluetooth radio started
@@ -120,7 +153,6 @@ static uint16_t sentCount = 0;
 static int32_t sentSum = 0;
 static uint8_t sentGen = 0, sentRemote = 0;
 static volatile uint32_t lastCmdMs = 0;   // last valid command from the Tab5
-static bool i2cUp = false;
 
 // Milliseconds from t to now, or 0 if t is the newer of the two (another task
 // stamped it after `now` was read).
@@ -131,6 +163,63 @@ static inline uint32_t since(uint32_t now, uint32_t t) {
 
 static uint32_t lastBeaconMs = 0;   // relay: last beacon sent; remote: last beacon heard
 static bool beaconHeard = false;
+
+// ---------------------------------------------------------------- who this node is
+//
+// Its number and pins, as kept in its settings (the rules are in wsl_fw.h).
+
+static wsl::NodeStore loadStore() {
+  wsl::NodeStore s;
+  s.hasId = prefs.isKey("id");
+  s.id = prefs.getUChar("id", 0);
+  s.hasUsb = prefs.isKey("bid");
+  s.usbId = prefs.getUChar("bid", 0);
+  s.hasPins = prefs.isKey("sda") && prefs.isKey("scl");
+  s.sda = prefs.getUChar("sda", 0);
+  s.scl = prefs.getUChar("scl", 0);
+  s.hasFp = prefs.isKey("fp");
+  s.fp = prefs.getUInt("fp", 0);
+  s.keep = prefs.getUChar("keep", 0) != 0;
+  return s;
+}
+
+// Writes what changed. The order matters if the power goes half-way: the
+// fingerprint is written after the values it vouches for, and the "keep" note
+// is set last and removed last.
+static void saveStore(const wsl::NodeStore& was, const wsl::NodeStore& s) {
+  if (was.hasId && !s.hasId) prefs.remove("id");
+  if (s.hasId && (!was.hasId || was.id != s.id)) prefs.putUChar("id", s.id);
+  if (s.hasUsb && (!was.hasUsb || was.usbId != s.usbId)) prefs.putUChar("bid", s.usbId);
+  if (s.hasPins && (!was.hasPins || was.sda != s.sda || was.scl != s.scl)) {
+    prefs.putUChar("sda", s.sda);
+    prefs.putUChar("scl", s.scl);
+  }
+  if (s.hasFp && (!was.hasFp || was.fp != s.fp)) prefs.putUInt("fp", s.fp);
+  if (s.keep && !was.keep) prefs.putUChar("keep", 1);
+  if (!s.keep && was.keep) prefs.remove("keep");
+}
+
+// Did the running firmware come over USB? The flashing tool resets the chip's
+// record of which firmware slot to start, which leaves the running slot's
+// state "undefined"; firmware that came as an update from the Tab5 is "new",
+// then "on trial", then "valid".
+static bool flashedOverUsb() {
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t st;
+  return running && esp_ota_get_state_partition(running, &st) == ESP_OK && st == ESP_OTA_IMG_UNDEFINED;
+#else
+  return false;   // the record does not tell: the fingerprint has to do
+#endif
+}
+
+// A fingerprint of the firmware that is running: it differs from build to build.
+static uint32_t firmwarePrint() {
+  uint32_t fp = 0;
+  memcpy(&fp, esp_app_get_description()->app_elf_sha256, sizeof(fp));
+  return fp;
+}
+static uint32_t fwPrint = 0;
 
 // ---------------------------------------------------------------- sniffer
 
@@ -413,6 +502,178 @@ static void nowInit() {
   esp_now_add_peer(&peer);
 }
 
+// ---------------------------------------------------------------- new firmware
+//
+// The Tab5 can send a wired node new firmware over the I2C wires, from a file
+// on its SD card. wsl_fw.h has the whole story and the part that decides what
+// to do; here is the part that touches the chip.
+//
+// The node has two firmware slots. New firmware goes into the one that is not
+// running, so nothing is lost until it has arrived whole and been checked.
+// Then the node restarts into it on trial. The Tab5 asks it what it runs, and
+// on getting the answer tells it to stay (WSL_CMD_FW_KEEP). If that has not
+// happened after 40 seconds the node goes back to the old slot by itself.
+//
+// Whatever keeps the chip busy with its flash for more than a moment (making
+// room, checking what arrived, noting that the firmware stays) is done off the
+// bus: a node that stalls in the middle of an exchange holds the bus up for
+// everybody.
+
+#if !NODE_REMOTE
+static void i2cJoin();
+static bool i2cUp = false;
+static bool i2cFast = false;              // joined with timing for a fast bus (during an update)
+
+static void i2cRejoin() {
+  for (int tries = 0; tries < 400 && !i2cUp; tries++) {
+    i2cJoin();
+    if (!i2cUp) delay(5 + (esp_random() & 31));
+  }
+}
+
+static wsl::FwReceiver fw;
+static esp_ota_handle_t otaHandle = 0;
+static const esp_partition_t* otaPart = nullptr;
+static bool otaOpen = false;
+enum : uint8_t { TRIAL_OFF, TRIAL_ON, TRIAL_DECIDING };
+static std::atomic<uint8_t> fwTrial{TRIAL_OFF};   // not off: running firmware that has not been told to stay yet
+static volatile bool keepAsked = false;   // WSL_CMD_FW_KEEP has come in
+static uint8_t fwSlot = 0;                // which of the two slots is running
+static uint8_t fwHash[4];                 // start of the running firmware's SHA-256...
+static volatile bool fwHashKnown = false; // ...once it has been worked out
+static constexpr uint32_t TRIAL_MS = 40000;
+
+// Tells the framework not to accept new firmware the moment it starts: that
+// is for the Tab5 to say.
+extern "C" bool verifyRollbackLater() { return true; }
+
+struct NodeFw : wsl::FwTarget {
+  uint32_t ms() override { return millis(); }
+
+  bool begin(uint32_t size) override {
+    // For the next minute or two nothing else matters: stop listening to the air.
+    portENTER_CRITICAL(&mux);
+    mode = WSL_MODE_IDLE;
+    portEXIT_CRITICAL(&mux);
+    if (!bleMode) esp_wifi_set_promiscuous(false);
+    if (otaOpen) esp_ota_abort(otaHandle);
+    otaOpen = false;
+    otaPart = esp_ota_get_next_update_partition(nullptr);
+    if (!otaPart) return false;
+    // Erasing stops the chip from answering for a good part of a second at a
+    // time. So: off the bus, erase, back on.
+    Wire.end();
+    i2cUp = false;
+    otaOpen = esp_ota_begin(otaPart, size, &otaHandle) == ESP_OK;
+    // Back with timing for a fast bus, so that the Tab5 can try one. A slower
+    // bus is fine with it too. The restart at the end undoes it.
+    i2cFast = true;
+    i2cRejoin();
+    return otaOpen;
+  }
+
+  bool write(const uint8_t* d, size_t n) override { return otaOpen && esp_ota_write(otaHandle, d, n) == ESP_OK; }
+
+  uint8_t finish() override {
+    if (!otaOpen) return WSL_FW_ERR_WRITE;
+    otaOpen = false;
+    // Reading a megabyte back and writing settings is flash work again: off
+    // the bus. If all is well the node restarts from there.
+    Wire.end();
+    i2cUp = false;
+    uint8_t err = WSL_FW_OK;
+    if (esp_ota_end(otaHandle) != ESP_OK) {   // checks the SHA-256 at its end, and that it is firmware for this chip
+      err = WSL_FW_ERR_IMAGE;
+    } else {
+      // The file may have been built for another node number or other pins:
+      // stay who we are.
+      const wsl::NodeStore was = loadStore();
+      wsl::NodeStore s = was;
+      wsl::identCarry(s, {nodeId, sdaPin, sclPin});
+      saveStore(was, s);
+      if (esp_ota_set_boot_partition(otaPart) != ESP_OK) {
+        prefs.remove("keep");
+        err = WSL_FW_ERR_BOOT;
+      }
+    }
+    if (err) i2cRejoin();   // back, to say what went wrong
+    return err;
+  }
+
+  void restart() override {
+    delay(20);
+    ESP.restart();
+  }
+};
+static NodeFw nodeFw;
+
+// The trial ends by the clock, whatever the main loop is doing: firmware that
+// hangs in there is thrown out like firmware that cannot use the bus.
+static void trialGuard(void*) {
+  vTaskDelay(pdMS_TO_TICKS(TRIAL_MS));
+  for (;;) {
+    uint8_t s = TRIAL_ON;
+    if (fwTrial.compare_exchange_strong(s, TRIAL_DECIDING)) {
+      Serial.println("new firmware was not told to stay: going back to the old one");
+      vTaskDelay(pdMS_TO_TICKS(20));
+      esp_ota_mark_app_invalid_rollback_and_reboot();   // comes back only if there is nothing to go back to
+      fwTrial = TRIAL_ON;
+      break;
+    }
+    if (s == TRIAL_OFF) break;        // it was kept
+    vTaskDelay(pdMS_TO_TICKS(20));    // it is being kept at this very moment: see how that ends
+  }
+  vTaskDelete(nullptr);
+}
+
+static void fwSetup() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t st;
+  if (running && esp_ota_get_state_partition(running, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+    fwTrial = TRIAL_ON;
+    xTaskCreate(trialGuard, "fwtrial", 4096, nullptr, 5, nullptr);
+  }
+  if (running && running->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
+      running->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX)
+    fwSlot = (uint8_t)(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN);
+  const esp_partition_t* spare = esp_ota_get_next_update_partition(nullptr);
+  fw.chip = NODE_CHIP;
+  fw.room = spare ? spare->size : 0;
+}
+
+static void fwLoop() {
+  if (keepAsked) {   // the Tab5 has heard this firmware answer, and says it may stay
+    keepAsked = false;
+    uint8_t s = TRIAL_ON;
+    if (fwTrial.compare_exchange_strong(s, TRIAL_DECIDING)) {
+      Wire.end();   // (flash work)
+      i2cUp = false;
+      const bool kept = esp_ota_mark_app_valid_cancel_rollback() == ESP_OK;
+      if (kept) {
+        const wsl::NodeStore was = loadStore();
+        wsl::NodeStore st = was;
+        wsl::identSettle(st, fwPrint);
+        saveStore(was, st);
+      }
+      fwTrial = kept ? TRIAL_OFF : TRIAL_ON;   // still on trial: it says so, and the Tab5 tells it again
+      i2cRejoin();
+      Serial.println(kept ? "new firmware: the Tab5 says it stays" : "new firmware: could not be marked as the one to keep");
+    }
+  }
+  static bool hashTried = false;
+  if (!hashTried) {   // once, after start-up: takes a moment, and the bus is served meanwhile
+    hashTried = true;
+    uint8_t sha[32];
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (running && esp_partition_get_sha256(running, sha) == ESP_OK) {
+      memcpy(fwHash, sha, sizeof(fwHash));
+      fwHashKnown = true;
+    }
+  }
+  fw.work(nodeFw);
+}
+#endif
+
 // ---------------------------------------------------------------- I2C slave
 
 #if !NODE_REMOTE
@@ -425,18 +686,25 @@ template <typename T> static T* newResp(uint8_t cmd) {
 }
 
 static void onI2cReceive(int n) {
-  uint8_t in[16];
+  static uint8_t in[WSL_FW_FRAME_MAX];
   int len = 0;
+  bool tooLong = false;
   while (Wire.available()) {
     const uint8_t b = Wire.read();
     if (len < (int)sizeof(in)) in[len++] = b;
+    else tooLong = true;
   }
   (void)n;
   respLen = 0;          // whatever was waiting belongs to an older command
   sentTrack = false;
   sentRemote = 0;
-  if (len < 2 || wsl_crc8(in, len - 1) != in[len - 1]) return;
+  if (tooLong || len < 2) return;
   const uint32_t now = millis();
+  if (in[0] == WSL_CMD_FW_DATA) {   // a piece of new firmware: a long frame with a check of its own
+    fw.data(in, len, now);
+    return;
+  }
+  if (len > 16 || wsl_crc8(in, len - 1) != in[len - 1]) return;
   lastCmdMs = now;
 
   switch (in[0]) {
@@ -453,16 +721,11 @@ static void onI2cReceive(int n) {
       auto* r = newResp<WslStatusResp>(in[0]);
       r->proto = WSL_PROTO_VERSION;
       r->node_id = nodeId;
-#if CONFIG_IDF_TARGET_ESP32C3
-      r->chip = WSL_CHIP_C3;
-#elif CONFIG_IDF_TARGET_ESP32S3
-      r->chip = WSL_CHIP_S3;
-#elif CONFIG_IDF_TARGET_ESP32C6
-      r->chip = WSL_CHIP_C6;
-#endif
+      r->chip = NODE_CHIP;
       r->mode = mode;
       r->channel = curChannel;
       r->flags = flags & WSL_FLAG_RELAY;
+      if (fw.room) r->flags |= WSL_FLAG_CAN_UPDATE;
 #if NODE_BLE
       r->flags |= WSL_FLAG_CAN_BLE | (bleMode ? WSL_FLAG_BLE : 0) | (bleFailed ? WSL_FLAG_BLE_FAIL : 0);
 #endif
@@ -549,6 +812,40 @@ static void onI2cReceive(int n) {
       wsl_seal(*r);
       break;
     }
+
+    case WSL_CMD_FW_STATUS: {
+      auto* r = newResp<WslFwResp>(in[0]);
+      r->version = fwVersionRunning();
+      r->slot = fwSlot;
+      if (fwTrial) r->flags |= WSL_FWF_TRIAL;
+      if (fwHashKnown) {
+        r->flags |= WSL_FWF_HASH;
+        memcpy(r->hash, fwHash, sizeof(r->hash));
+      }
+      fw.status(*r, now);
+      wsl_seal(*r);
+      break;
+    }
+
+    case WSL_CMD_FW_BEGIN:
+      if (len == 1 + (int)sizeof(WslFwBegin) + 1) {
+        WslFwBegin b;
+        memcpy(&b, in + 1, sizeof(b));
+        fw.begin(b, now);
+      }
+      break;
+
+    case WSL_CMD_FW_END:
+      if (len == 2) fw.end(now);
+      break;
+
+    case WSL_CMD_FW_ABORT:
+      if (len == 2) fw.abort(now);
+      break;
+
+    case WSL_CMD_FW_KEEP:
+      if (len == 2) keepAsked = true;
+      break;
   }
 }
 
@@ -582,17 +879,19 @@ static void onI2cRequest() {
 // Joining the bus is refused when it is not idle at that instant, which
 // happens whenever the Tab5 is talking to another node: just try again.
 static void i2cJoin() {
-  i2cUp = Wire.begin((uint8_t)(WSL_I2C_BASE + nodeId), NODE_SDA_PIN, NODE_SCL_PIN, 0);
+  i2cUp = Wire.begin((uint8_t)(WSL_I2C_BASE + nodeId), sdaPin, sclPin, i2cFast ? 400000 : 0);
 }
 #endif
 
 // ---------------------------------------------------------------- serial console
 
 static void printInfo() {
-  Serial.printf("WiFi Source Locator node  role=%s id=%u", NODE_REMOTE ? "remote" : "wired", nodeId);
+  Serial.printf("WiFi Source Locator node  v%u role=%s id=%u", (unsigned)fwVersionRunning(),
+                NODE_REMOTE ? "remote" : "wired", nodeId);
 #if !NODE_REMOTE
-  Serial.printf(" i2c=0x%02X sda=GPIO%d scl=GPIO%d%s", WSL_I2C_BASE + nodeId, (int)NODE_SDA_PIN, (int)NODE_SCL_PIN,
+  Serial.printf(" i2c=0x%02X sda=GPIO%d scl=GPIO%d%s", WSL_I2C_BASE + nodeId, (int)sdaPin, (int)sclPin,
                 i2cUp ? "" : " (NOT JOINED: bus busy or a line held low)");
+  Serial.printf(" slot=%u%s", fwSlot, fwTrial ? " (NEW FIRMWARE ON TRIAL)" : "");
 #endif
   uint8_t cnt = 0;
   for (auto& d : devices) cnt += d.used;
@@ -672,12 +971,26 @@ void setup() {
     curChannel = 0;
   }
 #endif
-  // An id set from the console sticks until firmware built for another id is flashed.
-  if (prefs.getUChar("bid", 0xFF) != NODE_ID) {
-    if (prefs.isKey("id")) prefs.remove("id");
-    prefs.putUChar("bid", NODE_ID);
+#if !NODE_REMOTE
+  fwSetup();
+  const bool trial = fwTrial;
+#else
+  const bool trial = false;
+#endif
+  // An id set from the console sticks until firmware built for another id is
+  // flashed over USB. Firmware that came as an update from the Tab5 changes
+  // neither the id nor the pins (wsl_fw.h).
+  {
+    fwPrint = firmwarePrint();
+    const wsl::NodeStore was = loadStore();
+    wsl::NodeStore s = was;
+    const wsl::NodeIdent me = wsl::identBoot(s, NODE_ID, NODE_SDA_PIN, NODE_SCL_PIN, fwPrint, flashedOverUsb());
+    if (!trial) wsl::identSettle(s, fwPrint);
+    saveStore(was, s);
+    nodeId = me.id;
+    sdaPin = me.sda;
+    sclPin = me.scl;
   }
-  nodeId = prefs.getUChar("id", NODE_ID) % WSL_MAX_WIRED;
 
 #if !NODE_REMOTE
   // The Tab5 switches all the wired nodes on at the same moment, and starting
@@ -702,7 +1015,9 @@ void setup() {
 #if NODE_REMOTE
   wantCfg.mode = WSL_MODE_IDLE;
 #else
-  Wire.setBufferSize(sizeof(WslDevResp) + 8);
+  // Room for a piece of new firmware. Not more than 255: the library counts
+  // what it hands over in a single byte.
+  Wire.setBufferSize(255);
   Wire.onReceive(onI2cReceive);
   Wire.onRequest(onI2cRequest);
   for (int tries = 0; tries < 200 && !i2cUp; tries++) {
@@ -716,7 +1031,15 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   pollSerial();
+#if !NODE_REMOTE
+  fwLoop();
+  // Orders wait while new firmware is on trial (changing radio means a
+  // restart, and a restart during the trial counts as a failure) and while an
+  // update is coming in.
+  if (cfgDirty && !fwTrial && !fw.busy()) applyCfg();
+#else
   if (cfgDirty) applyCfg();
+#endif
 
 #if NODE_REMOTE
   static uint32_t lastReportMs = 0;

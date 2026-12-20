@@ -35,6 +35,7 @@ enum {
   A_HIDE = 16,
   A_CLEAR = 20, A_HUNT, A_MAP, A_STOP, A_CAL, A_MUTE, A_CH_DN, A_CH_UP,
   A_N_DN, A_N_UP, A_AREA, A_UNDO, A_CLRPTS, A_EVEN, A_RESETCAL, A_GPS, A_REMOTES, A_FLIP,
+  A_FWOPEN, A_FWGO, A_FWALL, A_FWAGAIN, A_FWSTOP, A_FWCLOSE,
   A_ANG_DN = 100,
   A_ANG_UP = 120,
   A_ROW = 1000,
@@ -171,6 +172,8 @@ void nodePresence(App& a, int node, bool present, uint8_t chip, uint32_t now) {
   if (n.present == present) return;
   n.present = present;
   n.filt.reset();
+  n.fwKnown = false;   // whoever is there now may run something else
+  n.fwVersion = 0;
   if (!present) n.caps = 0;
   if (node < WSL_MAX_WIRED) {
     if (present && !a.anglesCustom) evenAngles(a, false);
@@ -457,7 +460,8 @@ void setTarget(App& a, const Dev& d) {
   resetTrackState(a);
 }
 
-bool tracking(const App& a) { return a.hasTarget && a.screen != SCR_SCAN; }
+// (Not while the nodes are being given new firmware: they are busy with that.)
+bool tracking(const App& a) { return a.hasTarget && a.screen != SCR_SCAN && a.fw.dialog != FWD_RUNNING; }
 
 void desiredMode(const App& a, bool relay, WslModeArgs& out) {
   memset(&out, 0, sizeof(out));
@@ -569,10 +573,13 @@ static void finishCal(App& a, uint32_t now) {
   toast(a, now, "Calibration saved");
 }
 
+static void fwOffer(App& a, uint32_t now);
+
 void tick(App& a, uint32_t now) {
   if (now - a.lastTickMs < 100) return;
   if (a.lastTickMs && tracking(a)) a.scanHoldMs += now - a.lastTickMs;
   a.lastTickMs = now;
+  fwOffer(a, now);
 
   for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++)
     if (a.nodes[i].present && now - a.nodes[i].lastOkMs > 4000) nodePresence(a, i, false, 0, now);
@@ -740,9 +747,172 @@ void logRow(const App& a, uint32_t now, wsl::LogRow& r) {
   r.readings = (int)a.survey.size();
 }
 
+// ---------------------------------------------------------------- new firmware for the nodes
+//
+// The hardware layer reads the node firmware files on the SD card and says what
+// it found (fwCard); the nodes say what they run (nodeFirmware). When a node
+// runs something older than the card holds, the update is offered - once for
+// each time a card is read - and "Update nodes" on the Nodes tab brings the
+// same dialog up at any time. The sending itself is wsl::FwSender's work.
+
+// Of two files that cannot be used, the one more worth mentioning.
+static int fwBadRank(uint8_t why) {
+  switch (why) {
+    case wsl::FW_FILE_DAMAGED:
+    case wsl::FW_FILE_MIXED_UP: return 4;
+    case wsl::FW_FILE_TOO_NEW:
+    case wsl::FW_FILE_TOO_OLD:
+    case wsl::FW_FILE_NO_TAG: return 3;
+    case wsl::FW_FILE_REMOTE: return 2;
+    case wsl::FW_FILE_OTHER_CHIP: return 1;
+    default: return 0;
+  }
+}
+
+bool fwCardAdd(FwCard& c, const char* name, const wsl::FwFileInfo& info, const uint8_t* program) {
+  if (!info.ok()) {
+    if (!c.badName[0] || fwBadRank(info.why) > fwBadRank(c.why)) {
+      c.why = info.why;
+      snprintf(c.badName, sizeof(c.badName), "%s", name);
+    }
+    return false;
+  }
+  FwFile& f = c.chip[info.chip & 3];
+  if (f.data && f.version >= info.version) return false;   // the one listed is as new
+  f.data = program;
+  f.size = info.size;
+  f.crc32 = info.crc32;
+  f.version = info.version;
+  snprintf(f.name, sizeof(f.name), "%s", name);
+  return true;
+}
+
+// Not to be called while fwBusy: the sender is reading from the files listed.
+void fwCard(App& a, const FwCard& c) {
+  a.fw.card = c;
+  a.fw.cardGen++;
+}
+
+uint8_t nodeFirmware(App& a, int node, const WslFwResp& r) {
+  if (node < 0 || node >= WSL_MAX_WIRED) return 0;
+  // Still waiting for the rest of an update that nobody is sending any more
+  // (it was stopped while the node could not hear, say): back to work.
+  if (r.state == WSL_FW_RECEIVING || r.state == WSL_FW_FAILED) return WSL_CMD_FW_ABORT;
+  if (r.state != WSL_FW_IDLE) return 0;                   // finishing one: ask again in a moment
+  if (r.flags & WSL_FWF_TRIAL) return WSL_CMD_FW_KEEP;    // new firmware, and we hear it: it may stay
+  a.nodes[node].fwKnown = true;
+  a.nodes[node].fwVersion = r.version;
+  return 0;
+}
+
+bool fwBusy(const App& a) { return a.fw.dialog == FWD_RUNNING; }
+
+static const FwFile& fwFileFor(const App& a, int node) { return a.fw.card.chip[a.nodes[node].chip & 3]; }
+
+// What the card means for one node, as things stand.
+static uint8_t fwPlan(const App& a, int i) {
+  const Node& n = a.nodes[i];
+  if (!n.present) return FWN_ABSENT;
+  if (!(n.caps & WSL_FLAG_CAN_UPDATE)) return FWN_OLD;
+  const FwFile& f = fwFileFor(a, i);
+  if (!f.data) return FWN_NO_FILE;
+  return n.fwKnown && f.version > n.fwVersion ? FWN_DUE : FWN_SAME;
+}
+
+static void fwOpen(App& a, uint32_t now) {
+  a.fw.dialog = FWD_OFFER;
+  a.fw.openedMs = now;
+  a.fw.offeredGen = a.fw.cardGen;
+}
+
+// Offers the update by itself: when the card holds something newer than a node
+// runs, every node has been heard on the matter, and nobody is in the middle
+// of something.
+static void fwOffer(App& a, uint32_t now) {
+  const Fw& f = a.fw;
+  if (f.dialog != FWD_NONE || f.offeredGen == f.cardGen) return;
+  if (a.tDown || (a.lastTouchMs && now - a.lastTouchMs < 1500) || a.calRunning || tracking(a)) return;
+  int due = 0;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    const Node& n = a.nodes[i];
+    if (!n.present || !(n.caps & WSL_FLAG_CAN_UPDATE)) continue;
+    if (!n.fwKnown) return;
+    due += fwPlan(a, i) == FWN_DUE;
+  }
+  if (due) fwOpen(a, now);
+}
+
+enum { FW_GO_DUE, FW_GO_ALL, FW_GO_AGAIN };   // the older ones / all that can take it / those that failed last time
+
+static void fwStart(App& a, int what, uint32_t now) {
+  Fw& f = a.fw;
+  int n = 0;
+  f.totalBytes = f.doneBytes = 0;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    const uint8_t plan = fwPlan(a, i), was = f.state[i];
+    const bool can = plan == FWN_DUE || plan == FWN_SAME;
+    bool go = plan == FWN_DUE || (what == FW_GO_ALL && plan == FWN_SAME);
+    if (what == FW_GO_AGAIN) {
+      if (was == FWN_OK) continue;   // done, and stays on screen as such
+      go = can && (was == FWN_FAILED || was == FWN_NOT_SENT);
+    }
+    f.state[i] = go ? (uint8_t)FWN_DUE : plan;
+    f.why[i] = f.nodeErr[i] = 0;
+    // (A node that has just been tried has not been asked again yet: it runs what it ran.)
+    f.from[i] = a.nodes[i].fwKnown ? a.nodes[i].fwVersion : what == FW_GO_AGAIN ? f.from[i] : (uint16_t)0;
+    f.to[i] = can ? fwFileFor(a, i).version : 0;
+    if (go) {
+      f.totalBytes += fwFileFor(a, i).size;
+      n++;
+    }
+  }
+  if (!n) return;
+  f.cur = -1;
+  f.stopping = false;
+  f.startMs = now;
+  f.endMs = 0;
+  f.offeredGen = f.cardGen;
+  f.dialog = FWD_RUNNING;   // from here on fwStep does the work
+  resetTrackState(a);
+}
+
+void fwStep(App& a, wsl::FwBus& bus, uint32_t now) {
+  Fw& f = a.fw;
+  if (f.dialog != FWD_RUNNING) return;
+  if (f.cur >= 0) {
+    if (f.stopping) f.tx.stop(bus);   // (leaves a node alone that has it all and is finishing)
+    f.tx.step(bus, now);
+    if (f.tx.running()) return;
+    f.state[f.cur] = f.tx.ok() ? FWN_OK : FWN_FAILED;
+    f.why[f.cur] = f.tx.why;
+    f.nodeErr[f.cur] = f.tx.nodeError;
+    f.doneBytes += f.tx.size;
+    a.nodes[f.cur].fwKnown = false;   // whatever it runs now, it is asked again
+    f.cur = -1;
+  }
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    if (f.state[i] != FWN_DUE) continue;
+    if (f.stopping) {
+      f.state[i] = FWN_NOT_SENT;
+      continue;
+    }
+    const FwFile& file = fwFileFor(a, i);
+    f.state[i] = FWN_NOW;
+    f.cur = (int8_t)i;
+    f.tx.start((uint8_t)i, file.data, file.size, file.crc32, a.nodes[i].chip, now);
+    return;
+  }
+  bus.speed(wsl::FwSender::NORMAL_HZ);   // all done: the bus goes back to normal
+  f.dialog = FWD_RESULT;
+  f.openedMs = now;
+  f.endMs = now;
+  resetTrackState(a);
+}
+
 // ---------------------------------------------------------------- drawing
 
 static const char* const TAB_NAMES[4] = {"Scan", "Hunt", "Map", "Nodes"};
+static const char* const CHIP_NAME[4] = {"ESP32", "XIAO C3", "XIAO S3", "XIAO C6"};
 
 static void drawTopBar(App& a, LovyanGFX& g, uint32_t now) {
   g.fillRect(0, 0, SCREEN_W, TOP_H, C_PANEL);
@@ -757,7 +927,8 @@ static void drawTopBar(App& a, LovyanGFX& g, uint32_t now) {
   for (int i = 0; i < WSL_MAX_NODES; i++)
     if (a.nodes[i].present) (i < WSL_MAX_WIRED ? wired : remote)++;
   char buf[96];
-  if (a.radio == RADIO_BLE) snprintf(buf, sizeof(buf), tracking(a) ? "Tracking Bluetooth LE" : "Scanning Bluetooth LE");
+  if (fwBusy(a)) snprintf(buf, sizeof(buf), "Updating the nodes");
+  else if (a.radio == RADIO_BLE) snprintf(buf, sizeof(buf), tracking(a) ? "Tracking Bluetooth LE" : "Scanning Bluetooth LE");
   else if (tracking(a)) snprintf(buf, sizeof(buf), "Tracking on ch %u", a.targetCh);
   else snprintf(buf, sizeof(buf), "Scanning ch 1-13");
   txt(g, buf, SCREEN_W - 16, 20, F18, tracking(a) ? C_GOOD : C_DIM, textdatum_t::middle_right);
@@ -1343,13 +1514,12 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
     drawNoNodes(g, 300);
     return;
   }
-  static const char* const CHIP[4] = {"ESP32", "XIAO C3", "XIAO S3", "XIAO C6"};
   const int y0 = 84;
   txt(g, "Node", 24, y0, F18, C_DIM);
   txt(g, "Board", 104, y0, F18, C_DIM);
-  txt(g, "Signal", 330, y0, F18, C_DIM);
-  txt(g, "Frames/s", 480, y0, F18, C_DIM);
-  txt(g, "Cal", 630, y0, F18, C_DIM);
+  txt(g, "Signal", 364, y0, F18, C_DIM);
+  txt(g, "Frames/s", 504, y0, F18, C_DIM);
+  txt(g, "Cal", 640, y0, F18, C_DIM);
   txt(g, "Errors", 740, y0, F18, C_DIM);
   txt(g, "Antenna direction", 900, y0, F18, C_DIM);
   int row = 0;
@@ -1360,10 +1530,16 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
     if (row & 1) g.fillRect(0, y, SCREEN_W, 58, 0x12161Du);
     const bool wired = i < WSL_MAX_WIRED;
     txtf(g, 24, my, F24, C_TEXT, textdatum_t::middle_left, wired ? "#%d" : "R%d", wired ? i : i - WSL_MAX_WIRED);
-    const char* board = wired ? CHIP[n.chip & 3] : "remote";
+    const char* board = wired ? CHIP_NAME[n.chip & 3] : "remote";
     txt(g, board, 104, my, F24, C_TEXT, textdatum_t::middle_left);
-    if (wired) {   // what it is listening for, when that is not plain WiFi
-      const int tx = 104 + g.textWidth(board) + 12;
+    if (wired) {   // its firmware version, and what it is listening for when that is not plain WiFi
+      int tx = 104 + g.textWidth(board) + 10;
+      if (n.fwKnown) {
+        char v[12];
+        snprintf(v, sizeof(v), "v%u", n.fwVersion);
+        txt(g, v, tx, my + 2, F18, C_DIM, textdatum_t::middle_left);
+        tx += g.textWidth(v) + 10;
+      }
       if (n.caps & WSL_FLAG_BLE_FAIL) txt(g, "BLE failed", tx, my + 2, F18, C_BAD, textdatum_t::middle_left);
       else if (nodeInBle(n)) txt(g, "Bluetooth", tx, my + 2, F18, C_BLE, textdatum_t::middle_left);
       else if (a.radio == RADIO_BLE)
@@ -1371,12 +1547,12 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
             textdatum_t::middle_left);
     }
     if (heard(a, n, now)) {
-      txtf(g, 330, my, F24, C_TEXT, textdatum_t::middle_left, "%d dBm", (int)lroundf(n.filt.value + n.cal));
-      txtf(g, 480, my, F24, C_TEXT, textdatum_t::middle_left, n.filt.rate < 9.95f ? "%.1f" : "%.0f", n.filt.rate);
+      txtf(g, 364, my, F24, C_TEXT, textdatum_t::middle_left, "%d dBm", (int)lroundf(n.filt.value + n.cal));
+      txtf(g, 504, my, F24, C_TEXT, textdatum_t::middle_left, n.filt.rate < 9.95f ? "%.1f" : "%.0f", n.filt.rate);
     } else {
-      txt(g, tracking(a) ? "--" : "scanning", 330, my, F24, C_DIM, textdatum_t::middle_left);
+      txt(g, tracking(a) ? "--" : "scanning", 364, my, F24, C_DIM, textdatum_t::middle_left);
     }
-    txtf(g, 630, my, F24, C_TEXT, textdatum_t::middle_left, "%+.1f", n.cal);
+    txtf(g, 640, my, F24, C_TEXT, textdatum_t::middle_left, "%+.1f", n.cal);
     txtf(g, 740, my, F24, n.errors ? C_WARN : C_DIM, textdatum_t::middle_left, "%u", (unsigned)n.errors);
     if (wired) {
       button(a, g, 900, y + 4, 72, 50, "-", A_ANG_DN + i);
@@ -1389,18 +1565,248 @@ static void drawNodes(App& a, LovyanGFX& g, uint32_t now) {
   }
   txt(g, "Antenna direction: 0 = straight ahead (top of this screen), clockwise from above.", 24, 596, F18,
       C_DIM);
-  button(a, g, 24, 632, 300, 64, "Even spacing", A_EVEN);
-  button(a, g, 340, 632, 300, 64, "Reset calibration", A_RESETCAL);
-  button(a, g, 656, 632, 300, 64, a.remotes ? "Remote nodes: on" : "Remote nodes: off", A_REMOTES, a.remotes);
-  button(a, g, 972, 632, 284, 64, "Flip screen", A_FLIP);
+  int due = 0;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) due += fwPlan(a, i) == FWN_DUE;
+  button(a, g, 24, 632, 222, 64, "Even spacing", A_EVEN);
+  button(a, g, 258, 632, 262, 64, "Reset calibration", A_RESETCAL);
+  button(a, g, 532, 632, 268, 64, a.remotes ? "Remote nodes: on" : "Remote nodes: off", A_REMOTES, a.remotes);
+  button(a, g, 812, 632, 200, 64, "Flip screen", A_FLIP);
+  button(a, g, 1024, 632, 232, 64, "Update nodes", A_FWOPEN, due > 0);   // lit: the SD card holds something newer
   if (a.perf.fps)
     txtf(g, SCREEN_W - 24, 596, F18, C_DIM, textdatum_t::top_right, "draw %u + %u ms   %u fps   bus %u%%",
          a.perf.drawMs, a.perf.pushMs, a.perf.fps, a.perf.busPct);
 }
 
+// ---------------------------------------------------------------- the update dialog
+
+static const char* fwWhyText(uint8_t why, uint8_t err) {
+  switch (why) {
+    case wsl::FW_WHY_SILENT: return "did not answer";
+    case wsl::FW_WHY_REFUSED:
+      switch (err) {
+        case WSL_FW_ERR_CHIP: return "the file is for another kind of board";
+        case WSL_FW_ERR_SIZE: return "the file does not fit in this node";
+        case WSL_FW_ERR_ROOM: return "could not make room for it";
+        case WSL_FW_ERR_WRITE: return "its memory would not take it";
+        case WSL_FW_ERR_CRC: return "arrived damaged";
+        case WSL_FW_ERR_IMAGE: return "the node found the file faulty";
+        case WSL_FW_ERR_BOOT: return "could not be switched over to it";
+        default: return "refused by the node";
+      }
+    case wsl::FW_WHY_NO_ROOM: return "did not come back from making room";
+    case wsl::FW_WHY_LINK: return "too much got lost on the wires";
+    case wsl::FW_WHY_RESTARTED: return "restarted in the middle";
+    case wsl::FW_WHY_NOT_BACK: return "has not been heard from since";
+    case wsl::FW_WHY_OLD: return "went back to its old firmware";
+    case wsl::FW_WHY_STOPPED: return "stopped";
+    default: return "failed";
+  }
+}
+
+static const char* fwFileWhyText(uint8_t why) {
+  switch (why) {
+    case wsl::FW_FILE_OTHER_CHIP: return "is not for a XIAO node";
+    case wsl::FW_FILE_DAMAGED:
+    case wsl::FW_FILE_MIXED_UP: return "is damaged or cut short: copy it again";
+    case wsl::FW_FILE_NO_TAG: return "is not node firmware of version 4 or later";
+    case wsl::FW_FILE_REMOTE: return "is for a remote node: those take new firmware over USB";
+    case wsl::FW_FILE_TOO_NEW: return "needs newer Tab5 firmware: update the Tab5 first";
+    case wsl::FW_FILE_TOO_OLD: return "is too old to work with this Tab5 firmware";
+    default: return "is not firmware";
+  }
+}
+
+static void fwClock(char* out, size_t n, uint32_t ms) {
+  snprintf(out, n, "%u:%02u", (unsigned)(ms / 60000), (unsigned)(ms / 1000 % 60));
+}
+
+static void drawFw(App& a, LovyanGFX& g, uint32_t now) {
+  const Fw& f = a.fw;
+  const bool offer = f.dialog == FWD_OFFER, running = f.dialog == FWD_RUNNING;
+  uint8_t st[WSL_MAX_WIRED];
+  int shown = 0, due = 0, same = 0, old = 0, noFile = 0, ok = 0, failed = 0, notSent = 0;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    st[i] = offer ? fwPlan(a, i) : f.state[i];
+    shown += st[i] != FWN_ABSENT;
+    due += st[i] == FWN_DUE || st[i] == FWN_NOW;
+    same += st[i] == FWN_SAME;
+    old += st[i] == FWN_OLD;
+    noFile += st[i] == FWN_NO_FILE;
+    ok += st[i] == FWN_OK;
+    failed += st[i] == FWN_FAILED;
+    notSent += st[i] == FWN_NOT_SENT;
+  }
+  int files = 0;
+  for (auto& c : f.card.chip) files += c.data != nullptr;
+  const int X = 48;
+  char buf[160];
+
+  // What this is about.
+  uint32_t tc = C_TEXT;
+  if (offer) {
+    snprintf(buf, sizeof(buf), "Update the nodes");
+  } else if (running) {
+    snprintf(buf, sizeof(buf), f.stopping ? "Stopping..." : "Updating the nodes");
+  } else if (ok && !failed && !notSent) {
+    snprintf(buf, sizeof(buf), ok == 1 ? "The node is updated" : "All %d nodes are updated", ok);
+    tc = C_GOOD;
+  } else {
+    snprintf(buf, sizeof(buf), "%d of %d nodes updated", ok, ok + failed + notSent);
+    tc = C_WARN;
+  }
+  txt(g, buf, X, 80, F40, tc);
+
+  // What the card holds.
+  if (files) {
+    int n = snprintf(buf, sizeof(buf), "On the SD card:");
+    for (int c = 1; c < 4; c++) {
+      const FwFile& file = f.card.chip[c];
+      if (!file.data || n >= (int)sizeof(buf)) continue;
+      if (files == 1) n += snprintf(buf + n, sizeof(buf) - n, "  %s version %u  (%s)", CHIP_NAME[c], file.version, file.name);
+      else n += snprintf(buf + n, sizeof(buf) - n, "  %s version %u ", CHIP_NAME[c], file.version);
+    }
+    txt(g, buf, X, 132, F18, C_TEXT);
+  } else {
+    txt(g, a.sd.state == SD_NONE ? "There is no SD card in the slot."
+           : a.sd.state == SD_UNREADABLE ? "The SD card cannot be read: format it as FAT32."
+           : "There is no node firmware on the SD card.",
+        X, 132, F18, C_WARN);
+  }
+  if (f.card.badName[0] && (!files || noFile)) {   // a file that looks as if it was meant, and why it will not do
+    snprintf(buf, sizeof(buf), "%s %s", f.card.badName, fwFileWhyText(f.card.why));
+    txt(g, buf, X, 156, F18, C_WARN);
+  }
+
+  // Node by node.
+  const int y0 = 190, RH = 46, SX = 520;
+  if (shown) {
+    txt(g, "Node", X, y0, F18, C_DIM);
+    txt(g, "Board", X + 90, y0, F18, C_DIM);
+    txt(g, "Runs", X + 250, y0, F18, C_DIM);
+    txt(g, "Card", X + 350, y0, F18, C_DIM);
+  } else {
+    drawNoNodes(g, 330);
+  }
+  int row = 0;
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    if (st[i] == FWN_ABSENT) continue;
+    const Node& n = a.nodes[i];
+    const int y = y0 + 26 + row * RH, my = y + RH / 2;
+    if (row & 1) g.fillRect(0, y, SCREEN_W, RH - 2, 0x12161Du);
+    row++;
+    txtf(g, X, my, F24, C_TEXT, textdatum_t::middle_left, "#%d", i);
+    txt(g, CHIP_NAME[n.chip & 3], X + 90, my, F24, C_TEXT, textdatum_t::middle_left);
+    // What it runs: frozen when the update began, live while it is only being offered.
+    const uint16_t runs = offer ? (n.fwKnown ? n.fwVersion : 0) : st[i] == FWN_OK ? f.to[i] : f.from[i];
+    if (st[i] == FWN_OLD) txt(g, "old", X + 250, my, F24, C_WARN, textdatum_t::middle_left);
+    else if (runs) txtf(g, X + 250, my, F24, st[i] == FWN_OK ? C_GOOD : C_TEXT, textdatum_t::middle_left, "v%u", runs);
+    else txt(g, "?", X + 250, my, F24, C_DIM, textdatum_t::middle_left);
+    const FwFile& file = fwFileFor(a, i);
+    const uint16_t has = offer ? (file.data ? file.version : 0) : f.to[i];
+    if (has) txtf(g, X + 350, my, F24, C_TEXT, textdatum_t::middle_left, "v%u", has);
+    else txt(g, "-", X + 350, my, F24, C_DIM, textdatum_t::middle_left);
+
+    const char* s = "";
+    uint32_t c = C_DIM;
+    switch (st[i]) {
+      case FWN_OLD: s = "needs one more update over USB first"; c = C_WARN; break;
+      case FWN_NO_FILE: s = "no file for this board on the card"; break;
+      case FWN_SAME: s = !runs ? "not asked yet" : has > runs ? "left as it is" : has < runs ? "newer than the card's" : "up to date"; break;
+      case FWN_DUE: s = offer ? "to be updated" : "waiting its turn"; c = offer ? C_ACCENT : C_TEXT; break;
+      case FWN_OK: s = "updated"; c = C_GOOD; break;
+      case FWN_FAILED: s = fwWhyText(f.why[i], f.nodeErr[i]); c = f.why[i] == wsl::FW_WHY_STOPPED ? C_WARN : C_BAD; break;
+      case FWN_NOT_SENT: s = "not sent"; c = C_WARN; break;
+      default: break;
+    }
+    if (st[i] != FWN_NOW) {
+      txt(g, s, SX, my, F24, c, textdatum_t::middle_left);
+      continue;
+    }
+    // The one in hand: a bar while the firmware travels, words before and after.
+    const wsl::FwSender& tx = f.tx;
+    const float part = tx.size ? (float)tx.sent / tx.size : 0;
+    if (tx.phase == wsl::FwSender::PH_SEND || tx.phase == wsl::FwSender::PH_ACK || tx.phase == wsl::FwSender::PH_END) {
+      const int bw = 380, bh = 22;
+      g.fillRoundRect(SX, my - bh / 2, bw, bh, 6, C_PANEL2);
+      g.fillRoundRect(SX, my - bh / 2, std::max(12, (int)(bw * part)), bh, 6, C_ACCENT);
+      txtf(g, SX + bw + 16, my, F24, C_TEXT, textdatum_t::middle_left, "%d %%", (int)(part * 100));
+      txtf(g, SCREEN_W - X, my + 2, F18, tx.errors ? C_WARN : C_DIM, textdatum_t::middle_right,
+           tx.errors ? "%u kHz, %u repeated" : "%u kHz", (unsigned)(tx.hz / 1000), (unsigned)tx.errors);
+    } else {
+      s = tx.phase == wsl::FwSender::PH_ROOM ? "making room for it..."
+          : tx.phase == wsl::FwSender::PH_PROBE ? "trying the wires for speed..."
+          : tx.phase == wsl::FwSender::PH_CHECK ? "checking what arrived..."
+          : tx.phase == wsl::FwSender::PH_BACK ? "restarting into it..."
+          : "asking the node...";
+      txt(g, s, SX, my, F24, C_ACCENT, textdatum_t::middle_left);
+    }
+  }
+
+  // What to know, and what can be done.
+  const int ny = 580, by = 640, bh = 60;
+  if (offer) {
+    if (due || same) {
+      txt(g, "Takes a minute or two for each node, one after the other. Hunting waits meanwhile.", X, ny, F18, C_DIM);
+      txt(g, "Keep the power on. A node that gets interrupted simply keeps the firmware it has.", X, ny + 24, F18, C_DIM);
+    } else if (shown && old == shown) {
+      txt(g, "These nodes run firmware from before updates over the wires (version 3 or older).", X, ny, F18, C_DIM);
+      txt(g, "Flash each of them over USB one last time; from then on new firmware comes from the SD card.", X, ny + 24, F18, C_DIM);
+    } else {
+      txt(g, "Copy the node firmware file (.bin) onto the SD card: at the top, or into its wsl folder.", X, ny, F18, C_DIM);
+      txt(g, "The card is read when it goes in, and the update is offered when a node runs something older.", X, ny + 24, F18, C_DIM);
+    }
+    int x = X;
+    if (due) {
+      snprintf(buf, sizeof(buf), due == 1 ? "Update 1 node" : "Update %d nodes", due);
+      button(a, g, x, by, 300, bh, buf, A_FWGO, true);
+      x += 316;
+    }
+    if (same) {
+      if (due) snprintf(buf, sizeof(buf), "Send to all %d", due + same);
+      else snprintf(buf, sizeof(buf), same == 1 ? "Send it anyway" : "Send to all %d anyway", same);
+      button(a, g, x, by, due ? 240 : 340, bh, buf, A_FWALL);
+    }
+    button(a, g, SCREEN_W - X - 220, by, 220, bh, due ? "Not now" : "Close", A_FWCLOSE);
+  } else if (running) {
+    txt(g, "Keep the power on. If anything goes wrong, a node keeps the firmware it has.", X, ny, F18, C_DIM);
+    char el[16];
+    fwClock(el, sizeof(el), now - f.startMs);
+    const uint32_t sent = f.doneBytes + (f.cur >= 0 ? f.tx.sent : 0);
+    if (sent > 60000 && sent < f.totalBytes && !f.stopping) {
+      const uint32_t left = (uint32_t)((uint64_t)(f.totalBytes - sent) * (now - f.startMs) / sent);
+      if (left < 50000) snprintf(buf, sizeof(buf), "%s so far, under a minute to go", el);
+      else snprintf(buf, sizeof(buf), "%s so far, about %u min to go", el, (unsigned)((left + 30000) / 60000));
+    } else {
+      snprintf(buf, sizeof(buf), "%s so far", el);
+    }
+    txt(g, buf, X, ny + 24, F18, C_TEXT);
+    if (f.stopping) txt(g, "Stopping...", SCREEN_W - X - 110, by + bh / 2, F24, C_DIM, textdatum_t::middle_center);
+    else button(a, g, SCREEN_W - X - 220, by, 220, bh, "Stop", A_FWSTOP);
+  } else {
+    char el[16];
+    fwClock(el, sizeof(el), f.endMs - f.startMs);
+    if (failed || notSent) {
+      txt(g, "A node that was not updated still runs the firmware it had, and works as before.", X, ny, F18, C_DIM);
+      snprintf(buf, sizeof(buf), "Took %s.", el);
+      txt(g, buf, X, ny + 24, F18, C_DIM);
+      button(a, g, X, by, 300, bh, "Try those again", A_FWAGAIN);
+    } else {
+      snprintf(buf, sizeof(buf), "Took %s. Each node kept its number and its place in the ring.", el);
+      txt(g, buf, X, ny, F18, C_DIM);
+    }
+    button(a, g, SCREEN_W - X - 220, by, 220, bh, "Close", A_FWCLOSE, !(failed || notSent));
+  }
+}
+
 void draw(App& a, LovyanGFX& g, uint32_t now) {
   a.btns.clear();
   g.fillScreen(C_BG);
+  if (a.fw.dialog != FWD_NONE) {   // has the screen to itself: nothing behind it can be tapped
+    drawTopBar(a, g, now);
+    a.btns.clear();
+    drawFw(a, g, now);
+    return;
+  }
   switch (a.screen) {
     case SCR_SCAN: drawScan(a, g, now); break;
     case SCR_HUNT: drawHunt(a, g, now); break;
@@ -1567,6 +1973,12 @@ static void act(App& a, int id, uint32_t now) {
       a.prefsDirty = true;
       toast(a, now, "Calibration cleared");
       break;
+    case A_FWOPEN: fwOpen(a, now); break;
+    case A_FWGO: fwStart(a, FW_GO_DUE, now); break;
+    case A_FWALL: fwStart(a, FW_GO_ALL, now); break;
+    case A_FWAGAIN: fwStart(a, FW_GO_AGAIN, now); break;
+    case A_FWSTOP: a.fw.stopping = true; break;
+    case A_FWCLOSE: a.fw.dialog = FWD_NONE; break;
   }
 }
 
@@ -1583,9 +1995,10 @@ void touch(App& a, bool pressed, int x, int y, uint32_t now) {
     a.tx0 = a.tx = x;
     a.ty0 = a.ty = y;
     a.tScroll0 = a.scrollY;
-    a.tOnList = a.screen == SCR_SCAN && y >= LIST_Y && y < SCREEN_H - (a.hasSel ? FOOT_H : 0);
+    const bool dialog = a.fw.dialog != FWD_NONE;   // the update dialog covers everything else
+    a.tOnList = !dialog && a.screen == SCR_SCAN && y >= LIST_Y && y < SCREEN_H - (a.hasSel ? FOOT_H : 0);
     a.tDragNode = -1;
-    if (a.screen == SCR_MAP && a.hasTarget && inMap(x, y)) {
+    if (!dialog && a.screen == SCR_MAP && a.hasTarget && inMap(x, y)) {
       int bestD = 44 * 44;
       for (int i = WSL_MAX_WIRED; i < WSL_MAX_NODES; i++) {
         if (!a.nodes[i].present) continue;
@@ -1614,6 +2027,8 @@ void touch(App& a, bool pressed, int x, int y, uint32_t now) {
       return;
     }
     if (a.tMoved) return;
+    // A dialog that has only just come up: this tap was on its way to what was there before.
+    if (a.fw.dialog != FWD_NONE && now - a.fw.openedMs < 700) return;
     for (int i = (int)a.btns.size() - 1; i >= 0; i--) {
       const Btn& b = a.btns[i];
       if (a.tx0 >= b.x && a.tx0 < b.x + b.w && a.ty0 >= b.y && a.ty0 < b.y + b.h) {
@@ -1621,6 +2036,7 @@ void touch(App& a, bool pressed, int x, int y, uint32_t now) {
         return;
       }
     }
+    if (a.fw.dialog != FWD_NONE) return;
     if (a.screen == SCR_MAP && a.hasTarget && inMap(a.tx0, a.ty0)) {
       if (a.surveyGps) toast(a, now, "GPS mode: readings are added as you walk");
       else if (!a.headLive) toast(a, now, "No signal here - reading not added");

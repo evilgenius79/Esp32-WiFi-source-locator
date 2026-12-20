@@ -2,10 +2,13 @@
 // writes each screen to a .ppm image. See sim/build.sh.
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "../src/app.h"
+#include "fw_fake.h"
 
 static lgfx::LGFX_Sprite canvas;
 static std::mt19937 rng(3);
@@ -79,6 +82,303 @@ static void gpsMapStep(app::App& b, wsl::NmeaParser& parser, uint32_t t, float x
     for (int n = 0; n < 4; n++) app::feedTrack(b, n, 3, 3 * (int)lroundf(level - 4.0f * n), t + half * 100);
     app::tick(b, t + half * 100);
   }
+}
+
+// --- new firmware for the nodes: the bus and the nodes are the stand-ins from test/fw_fake.h
+
+// What the Tab5 does once a second: ask each node that can say so what it
+// runs, and pass on what the app has to say to that.
+static void askVersions(app::App& u, fake::Bus& bus) {
+  for (int i = 0; i < WSL_MAX_WIRED; i++) {
+    WslFwResp r;
+    if (!u.nodes[i].present || !(u.nodes[i].caps & WSL_FLAG_CAN_UPDATE) || u.nodes[i].fwKnown || !bus.status((uint8_t)i, r))
+      continue;
+    uint8_t f[2] = {app::nodeFirmware(u, i, r), 0};
+    f[1] = wsl_crc8(f, 1);
+    if (f[0]) bus.send((uint8_t)i, f, 2);
+  }
+}
+
+// Runs an update that has been started until it is over, with time passing as
+// it roughly would on the real bus. `at`: take a picture when this node is that far.
+static void runUpdate(app::App& u, fake::Bus& bus, uint32_t& t, int atNode = -1, float atPart = 0, const char* name = nullptr,
+                      int stopAtNode = -1) {
+  bool taken = false;
+  while (app::fwBusy(u)) {
+    const double wire = bus.wireMs;
+    const uint32_t asks = bus.asks;
+    bus.tick(t);
+    app::fwStep(u, bus, t);
+    t += 1 + (uint32_t)(bus.wireMs - wire) + 2 * (bus.asks - asks);   // the wire time, and the pause before each answer
+    if (atNode >= 0 && u.fw.cur == atNode && !taken && u.fw.tx.size && u.fw.tx.sent >= atPart * u.fw.tx.size) {
+      taken = true;
+      if (name) shot(u, t, name);
+      if (stopAtNode == atNode) {
+        tap(u, 1122, 670, t);   // Stop
+        if (!u.fw.stopping) printf("FAIL: the Stop button did not stop the update\n");
+      }
+    }
+  }
+  for (int k = 0; k < 3000; k++) bus.tick(t += 1);   // let whoever is restarting come back
+}
+
+static app::FwCard cardWith(const std::vector<uint8_t>& file, const char* name) {
+  app::FwCard c;
+  wsl::FwFileInfo info;
+  wsl::fwScanImage(file.data(), file.size(), info);
+  app::fwCardAdd(c, name, info, file.data() + info.start);
+  return c;
+}
+
+static int testUpdates(const char* out) {
+  int rc = 0;
+  char name[256];
+  const auto fail = [&](const char* what) {
+    printf("FAIL: %s\n", what);
+    rc = 1;
+  };
+  const std::vector<uint8_t> c3v4 = fake::makeImage(WSL_CHIP_C3, 4, 1100000, 1);
+  const std::vector<uint8_t> c3v5 = fake::makeImage(WSL_CHIP_C3, 5, 1104000, 2);
+  const std::vector<uint8_t> c3v3 = fake::makeImage(WSL_CHIP_C3, 3, 1000000, 3, wsl::FW_ROLE_WIRED, false);   // no tag: from before updates
+  const std::vector<uint8_t> s3v4 = fake::makeImage(WSL_CHIP_S3, 4, 1000000, 4);
+
+  // --- six XIAO C3 on version 4, and a card with version 5
+  {
+    app::App u;
+    uint32_t t = 1000;
+    u.batt.known = true;
+    u.batt.percent = 81;
+    app::SdCard sd;
+    sd.state = app::SD_READY;
+    app::sdStatus(u, sd, t);
+    fake::Bus bus;
+    std::vector<std::unique_ptr<fake::Node>> nodes;
+    for (int i = 0; i < 6; i++) {
+      nodes.emplace_back(new fake::Node(WSL_CHIP_C3, c3v4));
+      bus.nodes[i] = nodes[i].get();
+      app::nodePresence(u, i, true, WSL_CHIP_C3, t);
+      u.nodes[i].caps = WSL_FLAG_CAN_BLE | WSL_FLAG_CAN_UPDATE;
+    }
+    askVersions(u, bus);
+    app::tick(u, t += 200);
+    if (u.fw.dialog != app::FWD_NONE) fail("an update was offered with no card read");
+    tap(u, 8 + 3 * 168 + 80, 30, t);   // Nodes tab: versions shown, nothing to update
+    snprintf(name, sizeof(name), "%s/14_nodes_versions", out);
+    shot(u, t, name);
+    tap(u, 1140, 664, t += 2000);      // "Update nodes" with nothing on the card: says what to do
+    if (u.fw.dialog != app::FWD_OFFER) fail("the Update nodes button did not open the dialog");
+    snprintf(name, sizeof(name), "%s/15_update_no_file", out);
+    shot(u, t, name);
+    tap(u, 1122, 670, t += 1000);      // Close
+    if (u.fw.dialog != app::FWD_NONE) fail("the dialog did not close");
+
+    // The same version on the card: not offered by itself, but can be sent on request.
+    app::fwCard(u, cardWith(c3v4, "node-update-xiao-c3-v4.bin"));
+    app::tick(u, t += 3000);
+    if (u.fw.dialog != app::FWD_NONE) fail("an update to the version the nodes already run was offered");
+    tap(u, 1140, 664, t += 200);
+    snprintf(name, sizeof(name), "%s/16_update_same_version", out);
+    shot(u, t, name);
+    tap(u, 1122, 670, t += 1000);      // Close
+
+    // A newer one: offered as soon as the card has been read, but not in the middle of a tap.
+    app::fwCard(u, cardWith(c3v5, "node-update-xiao-c3-v5.bin"));
+    app::tick(u, t += 200);
+    if (u.fw.dialog != app::FWD_NONE) fail("the offer came up right after a tap");
+    app::tick(u, t += 2000);
+    if (u.fw.dialog != app::FWD_OFFER) fail("a newer version on the card was not offered");
+    snprintf(name, sizeof(name), "%s/17_update_offer", out);
+    shot(u, t, name);
+    tap(u, 198, 670, t);               // too soon after it appeared: must not count
+    if (u.fw.dialog != app::FWD_OFFER) fail("a tap that was on its way before the offer appeared was taken for an answer");
+    tap(u, 1122, 670, t += 1000);      // Not now
+    app::tick(u, t += 5000);
+    if (u.fw.dialog != app::FWD_NONE) fail("the offer came back after 'Not now'");
+    tap(u, 1140, 664, t += 200);       // ...but the button brings it back
+    tap(u, 198, 670, t += 1000);       // Update 6 nodes
+    if (!app::fwBusy(u)) fail("the update did not start");
+    snprintf(name, sizeof(name), "%s/18_update_running", out);
+    const uint32_t t0 = t;
+    runUpdate(u, bus, t, 2, 0.43f, name);
+    printf("update: 6 nodes, %u bytes each, %u s of simulated time at %u kHz, %u pieces repeated\n", (unsigned)c3v5.size(),
+           (unsigned)((u.fw.endMs - t0) / 1000), (unsigned)(wsl::FwSender::speedOf(0) / 1000), (unsigned)u.fw.tx.errors);
+    snprintf(name, sizeof(name), "%s/19_update_done", out);
+    shot(u, t, name);
+    int updated = 0;
+    for (auto& n : nodes) updated += n->version == 5 && !n->trial;
+    if (u.fw.dialog != app::FWD_RESULT || updated != 6 || bus.hz != 100000) fail("six nodes were not all updated");
+    tap(u, 1122, 670, t += 1000);      // Close
+    askVersions(u, bus);
+    app::tick(u, t += 3000);
+    if (u.fw.dialog != app::FWD_NONE) fail("an update was offered again right after it was done");
+    snprintf(name, sizeof(name), "%s/20_nodes_after_update", out);
+    shot(u, t, name);
+    for (int i = 0; i < 6; i++)
+      if (!u.nodes[i].fwKnown || u.nodes[i].fwVersion != 5) fail("a node does not show its new version");
+  }
+
+  // --- a mixed bag: an old node, a board with no file, firmware that does not start, poor wiring
+  {
+    app::App u;
+    uint32_t t = 1000;
+    app::SdCard sd;
+    sd.state = app::SD_READY;
+    app::sdStatus(u, sd, t);
+    fake::Bus bus;
+    bus.maxHz = 200000;
+    bus.loss = 0.02;
+    std::vector<std::unique_ptr<fake::Node>> nodes;
+    for (int i = 0; i < 6; i++) {
+      const bool s3 = i == 3;
+      nodes.emplace_back(new fake::Node(s3 ? WSL_CHIP_S3 : WSL_CHIP_C3, s3 ? s3v4 : c3v4));
+      bus.nodes[i] = nodes[i].get();
+      app::nodePresence(u, i, true, s3 ? WSL_CHIP_S3 : WSL_CHIP_C3, t);
+      u.nodes[i].caps = WSL_FLAG_CAN_BLE | WSL_FLAG_CAN_UPDATE;
+    }
+    nodes[1]->canUpdate = false;        // still on version 3
+    u.nodes[1].caps = WSL_FLAG_CAN_BLE;
+    nodes[4]->nextFirmwareDead = true;  // what it is sent will not start properly
+    askVersions(u, bus);
+    app::FwCard card = cardWith(c3v5, "node-update-xiao-c3-v5.bin");
+    wsl::FwFileInfo info;
+    wsl::fwScanImage(c3v3.data(), c3v3.size(), info);
+    app::fwCardAdd(card, "node0-xiao-c3-one-edge-v3.bin", info, c3v3.data());
+    app::fwCard(u, card);
+    app::tick(u, t += 2000);
+    snprintf(name, sizeof(name), "%s/21_update_offer_mixed", out);
+    shot(u, t, name);
+    if (u.fw.dialog != app::FWD_OFFER) fail("the update was not offered to a mixed set of nodes");
+    tap(u, 198, 670, t += 1000);        // Update 4 nodes
+    snprintf(name, sizeof(name), "%s/22_update_running_slow", out);
+    runUpdate(u, bus, t, 2, 0.6f, name);
+    snprintf(name, sizeof(name), "%s/23_update_result_mixed", out);
+    shot(u, t, name);
+    if (u.fw.state[0] != app::FWN_OK || u.fw.state[1] != app::FWN_OLD || u.fw.state[3] != app::FWN_NO_FILE ||
+        u.fw.state[4] != app::FWN_FAILED || u.fw.why[4] != wsl::FW_WHY_OLD || u.fw.state[5] != app::FWN_OK)
+      fail("the mixed update did not end as expected");
+    if (nodes[4]->version != 4 || nodes[1]->begins || nodes[3]->begins) fail("a node that should have been left alone was not");
+    tap(u, 198, 670, t += 1000);        // Try those again: this time it starts
+    if (!app::fwBusy(u)) fail("'Try those again' did not start anything");
+    runUpdate(u, bus, t);
+    if (u.fw.state[4] != app::FWN_OK || nodes[4]->version != 5 || nodes[0]->begins != 1) fail("trying a failed node again did not work");
+    snprintf(name, sizeof(name), "%s/24_update_retried", out);
+    shot(u, t, name);
+  }
+
+  // --- stopping half way, and a card that goes while the update runs
+  {
+    app::App u;
+    uint32_t t = 1000;
+    fake::Bus bus;
+    std::vector<std::unique_ptr<fake::Node>> nodes;
+    for (int i = 0; i < 3; i++) {
+      nodes.emplace_back(new fake::Node(WSL_CHIP_C3, c3v4));
+      bus.nodes[i] = nodes[i].get();
+      app::nodePresence(u, i, true, WSL_CHIP_C3, t);
+      u.nodes[i].caps = WSL_FLAG_CAN_UPDATE;
+    }
+    askVersions(u, bus);
+    app::fwCard(u, cardWith(c3v5, "node-update-xiao-c3-v5.bin"));
+    app::tick(u, t += 2000);
+    tap(u, 198, 670, t += 1000);
+    runUpdate(u, bus, t, 1, 0.3f, nullptr, 1);
+    snprintf(name, sizeof(name), "%s/25_update_stopped", out);
+    shot(u, t, name);
+    if (u.fw.state[0] != app::FWN_OK || u.fw.state[1] != app::FWN_FAILED || u.fw.why[1] != wsl::FW_WHY_STOPPED ||
+        u.fw.state[2] != app::FWN_NOT_SENT)
+      fail("stopping did not leave the nodes as it should");
+    if (nodes[1]->version != 4 || nodes[2]->begins || nodes[1]->rx->busy() || bus.hz != 100000)
+      fail("a stopped update left a node or the bus in the middle of things");
+    tap(u, 1122, 670, t += 1000);       // Close
+    if (u.fw.dialog != app::FWD_NONE) fail("the result of a stopped update did not close");
+  }
+
+  // --- loose ends, tidied up by the once-a-second round of questions
+  {
+    // Stopped while the node was off the bus making room: it never heard the stop.
+    app::App u;
+    uint32_t t = 1000;
+    fake::Bus bus;
+    fake::Node n0(WSL_CHIP_C3, c3v4);
+    bus.nodes[0] = &n0;
+    app::nodePresence(u, 0, true, WSL_CHIP_C3, t);
+    u.nodes[0].caps = WSL_FLAG_CAN_UPDATE;
+    askVersions(u, bus);
+    app::fwCard(u, cardWith(c3v5, "node-update-xiao-c3-v5.bin"));
+    app::tick(u, t += 2000);
+    tap(u, 198, 670, t += 1000);        // Update 1 node
+    while (app::fwBusy(u) && !(n0.begins && !n0.up)) {
+      bus.tick(t);
+      app::fwStep(u, bus, t);
+      t += 1;
+    }
+    tap(u, 1122, 670, t);               // Stop
+    runUpdate(u, bus, t);
+    if (u.fw.state[0] != app::FWN_FAILED || u.fw.why[0] != wsl::FW_WHY_STOPPED) fail("stopping during the first seconds did not stop");
+    if (!n0.rx->busy() || n0.restarts) fail("the node heard a stop it could not have heard");
+    askVersions(u, bus);                // finds it waiting for firmware nobody is sending, and says so
+    if (u.nodes[0].fwKnown) fail("a node in the middle of an update was taken at its word");
+    for (int k = 0; k < 3000; k++) bus.tick(t += 1);
+    if (n0.rx->busy() || n0.restarts != 1 || n0.version != 4) fail("a node left waiting was not sent back to work");
+    askVersions(u, bus);
+    if (!u.nodes[0].fwKnown || u.nodes[0].fwVersion != 4) fail("a node sent back to work does not show its version");
+
+    // New firmware on trial, and no update around to tell it to stay (the Tab5 was restarted, say).
+    fake::Node n1(WSL_CHIP_C3, c3v5);
+    n1.trial = true;
+    n1.bootAt = t;
+    bus.nodes[1] = &n1;
+    app::nodePresence(u, 1, true, WSL_CHIP_C3, t);
+    u.nodes[1].caps = WSL_FLAG_CAN_UPDATE;
+    askVersions(u, bus);
+    if (u.nodes[1].fwKnown) fail("a node on trial was listed before it was told to stay");
+    for (int k = 0; k < 500; k++) bus.tick(t += 1);
+    if (n1.trial) fail("a node on trial was not told to stay");
+    askVersions(u, bus);
+    for (int k = 0; k < 45000; k++) bus.tick(t += 1);
+    if (!u.nodes[1].fwKnown || u.nodes[1].fwVersion != 5 || n1.version != 5 || n1.restarts) fail("a node told to stay did not stay");
+  }
+
+  // --- not while hunting, and only nodes that are old: nothing to send, but an explanation
+  {
+    app::App u;
+    uint32_t t = 1000;
+    fake::Bus bus;
+    fake::Node n0(WSL_CHIP_C3, c3v4);
+    bus.nodes[0] = &n0;
+    app::nodePresence(u, 0, true, WSL_CHIP_C3, t);
+    u.nodes[0].caps = WSL_FLAG_CAN_UPDATE;
+    askVersions(u, bus);
+    WslDevEntry e = {};
+    e.mac[0] = 0x3C;
+    e.channel = 6;
+    e.kind = WSL_KIND_AP;
+    e.rssi = -50;
+    app::mergeDevice(u, 0, e, t);
+    app::tick(u, t += 2000);
+    tap(u, 400, 136 + 20, t);                  // pick it
+    tap(u, 1280 - 496 + 50, 720 - 60, t);      // Hunt
+    app::fwCard(u, cardWith(c3v5, "node-update-xiao-c3-v5.bin"));
+    app::tick(u, t += 5000);
+    if (!app::tracking(u) || u.fw.dialog != app::FWD_NONE) fail("an update was offered in the middle of a hunt");
+    tap(u, 8 + 80, 30, t += 100);              // back to Scan
+    app::tick(u, t += 2000);
+    if (u.fw.dialog != app::FWD_OFFER) fail("the update was not offered once the hunt was over");
+
+    app::App w;
+    for (int i = 0; i < 6; i++) {
+      app::nodePresence(w, i, true, WSL_CHIP_C3, t);
+      w.nodes[i].caps = WSL_FLAG_CAN_BLE;
+    }
+    app::fwCard(w, cardWith(c3v5, "node-update-xiao-c3-v5.bin"));
+    app::tick(w, t += 2000);
+    if (w.fw.dialog != app::FWD_NONE) fail("an update was offered to nodes that cannot take one");
+    tap(w, 8 + 3 * 168 + 80, 30, t);
+    tap(w, 1140, 664, t += 2000);
+    snprintf(name, sizeof(name), "%s/26_update_old_nodes", out);
+    shot(w, t, name);
+  }
+  return rc;
 }
 
 int main(int argc, char** argv) {
@@ -513,5 +813,6 @@ int main(int argc, char** argv) {
     snprintf(name, sizeof(name), "%s/6c_map_gps_far", out);
     shot(b, t, name);
   }
+  rc |= testUpdates(out);
   return rc;
 }
